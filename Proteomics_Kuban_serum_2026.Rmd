@@ -1,0 +1,2733 @@
+---
+title: "Proteomics_Kuban_serum_V0_V1"
+author: "Ana Galhoz"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    keep_md: yes
+    toc: true
+    toc_float: true
+    toc_collapsed: true
+    toc_depth: 5
+    theme: lumen
+---
+
+```{r knitr-options, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = TRUE,
+                      fig.width = 8, fig.height = 5)
+```
+
+## Libraries
+
+```{r libraries,warning=FALSE,message=FALSE}
+rm(list=ls())
+
+library(readr)
+library(readxl)
+library(writexl)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(stringr)
+library(purrr)
+library(limma)
+library(vsn)
+library(ggplot2)
+library(ggrepel)
+library(ggpubr)
+library(ggthemes)
+library(pheatmap)
+library(reshape2)
+library(cowplot)
+library(umap)
+.has <- function(pkg) requireNamespace(pkg, quietly = TRUE)
+if (.has("ggnewscale")) library(ggnewscale)
+```
+
+```{r set-working-directories, message=FALSE, class.source = 'fold-hide',echo=FALSE}
+if (.has("rstudioapi") && rstudioapi::isAvailable()) {
+  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+}
+
+# create directory for results
+dir.create(file.path(getwd(),'results'), showWarnings = FALSE)
+# create directory for plots
+dir.create(file.path(getwd(),'plots'), showWarnings = FALSE)
+dir.create(file.path(getwd(),'plots','qc'), showWarnings = FALSE)
+dir.create(file.path(getwd(),'plots','covariates'), showWarnings = FALSE)
+dir.create(file.path(getwd(),'plots','volcano_plots'), showWarnings = FALSE)
+dir.create(file.path(getwd(),'plots','signed_plots'), showWarnings = FALSE)
+dir.create(file.path(getwd(),'plots','longitudinal'), showWarnings = FALSE)
+```
+
+```{r parameters,echo=FALSE}
+set.seed(9)
+
+data_dir         <- "data input"
+file_pg_matrix   <- file.path(data_dir, "Serum_report.pg_matrix_KUBAN.tsv")
+file_matrix_info <- file.path(data_dir, "matrix_info.xlsx")
+file_clinical    <- file.path(data_dir, "all_participants_ID_visits.xlsx")
+file_nulisa      <- file.path(data_dir, "DE_subgroups_SERUM_adjusted.xlsx")         # NULISA premodiALS V0
+file_benatar     <- file.path(data_dir, "41591_2026_4528_MOESM3_ESM.xlsx")          # Benatar, Suppl Table S1
+
+# ParticipantCode starts with the CENTER, a 2- or 3-letter country code.
+center_codes <- c(
+  "CH"  = "Switzerland",
+  "DE"  = "Germany",
+  "FR"  = "France",
+  "SK"  = "Slovakia",
+  "TR"  = "Turkey"
+)
+
+clinical_cols <- c(
+  participant = "ParticipantCode",
+  visit       = "Visit",
+  group       = "type",                 # ALS / PGMC / CTRL
+  age         = "age",                  # age at the visit
+  sex         = "sex",
+  country     = "Country",              
+  dob         = "DateOfBirth",         
+  sampledate  = "Datum (Container)"   
+)
+
+# Extra clinical columns to carry along into `meta`
+clinical_extra <- c("mutation", "PreciseMutation", "DiseaseOnset",
+                    "SiteDiseaseOnset", "Disease duration", "Total ALSFRS-r",
+                    "EcasTotScore", "TotalMotorSigns", "UpperMotonScore", "LowerMotonScore")
+
+# Groups are read as labels from the patient table 
+group_levels  <- c("CTRL", "PGMC", "ALS")      
+
+drop_participants <- c("DENA1")   # remove 
+
+visits <- c("V0", "V1")
+
+# covariates tested for the need of adjustment
+covariates_candidate <- c("Age", "Sex", "Center", "Batch")
+covariates_adjust    <- c("Age", "Sex", "Center")  
+
+min_detect_fraction <- 0.66       
+min_detect_batch    <- 0.50        # >= 50% of the samples of a batch
+min_batches_ok      <- 0.80        #nfor >= 80% of the batches
+batch_min_n         <- 5           # batches with fewer samples are not counted in that rule
+filter_scope        <- "joint"     # "joint": V0 and V1 filtered/imputed together; "per_visit"
+norm_method         <- "vsn"    
+impute_method       <- "MinProb"   # "MinProb", "knn", "man" or "none"
+
+alpha_fdr    <- 0.10   # FDR threshold
+alpha_pvalue <- 0.05   # nominal p threshold for the p-value version of the plots
+
+# longitudinal V0 -> V1
+# age at V0 instead of age at the visit, otherwise age and visit carry the same information
+covariates_long       <- c("Age_baseline", "Sex", "Center")
+long_matrix           <- "imputed"    # "imputed" or "filtered" 
+annualise_change      <- FALSE        # TRUE: within-person change per year of follow-up; FALSE: change V0 -> V1
+disease_duration_unit <- "months"    
+n_top                 <- 30           # proteins of interest: top n of ALS vs CTRL and of PGMC vs CTRL
+max_disease_duration  <- 120          # months; longer durations are flagged as implausible
+drop_long_duration    <- FALSE        # TRUE: leave the flagged patients out of the disease duration analysis
+frs_col               <- make.names("Total ALSFRS-r")
+
+# comparison with NULISA (premodiALS V0) and Benatar (plasma)
+compare_alpha         <- 0.05         # threshold for every dataset, once on the FDR and once on the p-value
+fc_comparisons        <- c("ALS_CTRL", "PGMC_CTRL", "ALS_PGMC")   
+n_fc_label            <- 10           # proteins labelled for strongest agreement / disagreement
+covariates_clin       <- c("Visit", "Age", "Sex", "Center")   # clinical associations
+
+# set colours throughout
+colors_group <- c("CTRL" = "#6F8EB2", "PGMC" = "#ad5291", "ALS" = "#B2936F")
+
+colors_center <- c("CH" = "#0072B2",   # blue
+                   "DE" = "#E69F00",   # orange
+                   "FR" = "#009E73",   # green
+                   "SK" = "#D55E00",   # vermillion
+                   "TR" = "#CC79A7")   # pink
+colors_center_name <- setNames(unname(colors_center[names(center_codes)]),
+                               unname(center_codes))
+colors_batch <- setNames(
+  c("#8DD3C7","#FFD92F","#BEBADA","#FB8072","#80B1D3","#FDB462","#B3DE69",
+    "#FCCDE5","#BC80BD","#CCEBC5","#FFED6F","#A6CEE3","#1F78B4","#B2DF8A",
+    "#33A02C","#FB9A99","#E31A1C","#FDBF6F","#FF7F00","#CAB2D6"),
+  as.character(1:20))
+
+colors_sex <- c("F" = "#D95F02", "M" = "#7570B3")
+
+colors <- c(                       # signed p-value plots
+  'ALS'             = '#32A55E',
+  'PGMC'            = '#96AA9A',
+  'CTRL'            = '#CF7041',
+  'ALS sign. both'  = '#5E718B',
+  'CTRL sign. both' = '#E5C5BD',
+  'CTRL and PGMC'   = '#E5C5BD',
+  'ALS and PGMC'    = '#CF7041',
+  'ns'              = '#B4BFC5')
+
+colors_volcano <- list(            # volcano plots
+  ALS_CTRL  = c('CTRL' = "#C25F3D", 'ns' = 'lightgrey', 'ALS'  = "#3da0c2"),
+  PGMC_CTRL = c('CTRL' = "#C25F3D", 'ns' = 'lightgrey', 'PGMC' = "#3da0c2"),
+  ALS_PGMC  = c('PGMC' = "#C25F3D", 'ns' = 'lightgrey', 'ALS'  = "#3da0c2"))
+```
+
+```{r helper functions,echo=FALSE}
+## center code 
+extract_center <- function(codes, vocabulary = center_codes){
+  prefixes = names(vocabulary)
+  prefixes = prefixes[order(nchar(prefixes), decreasing = TRUE)]
+  vapply(codes, function(cd){
+    hit = prefixes[startsWith(cd, prefixes)]
+    if(length(hit)) hit[1] else NA_character_
+  }, character(1), USE.NAMES = FALSE)
+}
+
+## fetch a column by name, ignoring case and surrounding whitespace
+pick_col <- function(df, nm){
+  if(length(nm) != 1 || is.na(nm) || !nzchar(nm)) return(NULL)
+  hit = which(tolower(trimws(colnames(df))) == tolower(trimws(nm)))
+  if(!length(hit)) return(NULL)
+  df[[hit[1]]]
+}
+
+## visit labels -> V0 / V1 
+harmonise_visit <- function(x){
+  y = toupper(trimws(as.character(x)))
+  d = sub(".*?([0-9]+).*", "\\1", y)
+  out = ifelse(grepl("[0-9]", y), paste0("V", as.integer(d)), NA_character_)
+  out[grepl("BASELINE|BASAL", y)] = "V0"
+  out[grepl("FOLLOW", y) & is.na(out)] = "V1"
+  out
+}
+
+## sex -> F / M
+harmonise_sex <- function(x){
+  y = gsub("[^A-Z0-9]", "", toupper(trimws(as.character(x))))
+  out = rep(NA_character_, length(y))
+  out[y %in% c("F","FEMALE","W","WEIBLICH","2")] = "F"
+  out[y %in% c("M","MALE","MAENNLICH","MANNLICH","1")] = "M"
+  out
+}
+
+## harmonise the spelling of the diagnosis labels onto ALS / PGMC / CTRL
+harmonise_group <- function(x){
+  y = gsub("[^A-Z]", "", toupper(trimws(as.character(x))))
+  out = rep(NA_character_, length(y))
+  out[y %in% c("ALS","SALS","FALS","MND")]                                  = "ALS"
+  out[y %in% c("PGMC","PSMC","PRESYMPTOMATIC","PRESYMPTOMATICCARRIER",
+               "PRESYMP","CARRIER","ASYMPTOMATICCARRIER","MUTATIONCARRIER")] = "PGMC"
+  out[y %in% c("CTRL","CTR","CONTROL","CONTROLS","HC","HEALTHYCONTROL",
+               "HEALTHYCONTROLS","NC")]                                      = "CTRL"
+  out
+}
+
+## dates from excel: Date, POSIXct, excel serial number or text
+to_date <- function(x){
+  if(is.null(x)) return(as.Date(NA))
+  if(inherits(x, "Date")) return(x)
+  if(inherits(x, "POSIXt")) return(as.Date(x))
+  if(is.numeric(x)) return(as.Date(x, origin = "1899-12-30"))
+  as.Date(as.character(x), tryFormats = c("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"), optional = TRUE)
+}
+
+first_id <- function(x) vapply(strsplit(as.character(x), ";", fixed = TRUE),
+                               function(a) a[1], character(1))
+
+## average the technical replicates: columns of x sharing the same id
+average_replicates <- function(x, ids){
+  ids <- as.character(ids)
+  out <- vapply(unique(ids), function(id){
+    cols <- which(ids == id)
+    if(length(cols) == 1) x[, cols] else rowMeans(x[, cols, drop = FALSE], na.rm = TRUE)
+  }, numeric(nrow(x)))
+  out[is.nan(out)] <- NA_real_
+  rownames(out) <- rownames(x); colnames(out) <- unique(ids)
+  out
+}
+
+## imputation 
+impute_matrix <- function(x, method = "MinProb", q = 0.01, shift = 1.8, scale = 0.3){
+  if(method == "none") return(x)
+  if(method == "knn" && .has("impute"))
+    return(impute::impute.knn(as.matrix(x), rowmax = 0.9)$data)
+  if(method == "MinProb" && .has("imputeLCMD"))
+    return(imputeLCMD::impute.MinProb(as.matrix(x), q = q, tune.sigma = 1))
+  # Perseus-style manual imputation: down-shifted narrow normal, per sample
+  apply(x, 2, function(v){
+    mis <- is.na(v)
+    if(!any(mis)) return(v)
+    mu <- mean(v, na.rm = TRUE) - shift * sd(v, na.rm = TRUE)
+    sg <- scale * sd(v, na.rm = TRUE)
+    v[mis] <- rnorm(sum(mis), mean = mu, sd = sg)
+    v})
+}
+
+## significance stars
+p_to_stars <- function(p) case_when(p < .001 ~ "***", p < .01 ~ "**", p < .05 ~ "*", TRUE ~ "")
+
+## a list of ggplots over as many pages as needed: to pdf and inline
+print_pages <- function(plots, file, ncol = 4, nrow = 3, width = 14, height = 9){
+  if(!length(plots)) return(invisible(NULL))
+  pages = split(plots, ceiling(seq_along(plots) / (ncol*nrow)))
+  pdf(file, width = width, height = height)
+  for(pg in pages) print(ggarrange(plotlist = pg, ncol = ncol, nrow = nrow))
+  invisible(dev.off())
+  for(pg in pages) print(ggarrange(plotlist = pg, ncol = ncol, nrow = nrow))
+  invisible(NULL)
+}
+
+## save a pheatmap object as pdf 
+save_pheatmap_pdf <- function(x, filename, width=11/2, height=8/2) {
+  stopifnot(!missing(x)); stopifnot(!missing(filename))
+  pdf(filename, width=width, height=height)
+  grid::grid.newpage(); grid::grid.draw(x$gtable); dev.off()
+}
+
+make_pheatmap <- function(data, cluster_cols = TRUE, main = "Heatmap",
+                          value_label = "value", show_rownames = TRUE,
+                          labels_col = colnames(data),
+                          annotation_col = NA, annotation_colors = NA){
+  pheatmap::pheatmap(data, cutree_cols = 1,
+                     show_colnames = FALSE, show_rownames = show_rownames,
+                     fontsize = 6, fontsize_col = 4, fontsize_row = 4,
+                     annotation_col = annotation_col,
+                     annotation_colors = annotation_colors,
+                     color = viridis::viridis(100, option = "G", direction = -1),
+                     main = paste0(main, "\ncolour key: ", value_label),
+                     border_color = NA,
+                     cluster_cols = cluster_cols, cluster_rows = FALSE,
+                     labels_col = labels_col, na_col = "grey80")
+}
+
+## the fixed annotation colours, passed to every pheatmap
+annotation_colours <- function(){
+  list(Group = colors_group, Center = colors_center,
+       CenterName = colors_center_name, Batch = colors_batch, Sex = colors_sex)
+}
+
+## fixed palette for a metadata column; NULL for continuous ones such as Age
+palette_for <- function(term){
+  switch(term,
+         Group      = colors_group,
+         Center     = colors_center,
+         CenterName = colors_center_name,
+         Batch      = colors_batch,
+         Sex        = colors_sex,
+         NULL)
+}
+
+## column annotation data.frame for the heatmaps
+heatmap_annotation <- function(met){
+  data.frame(Group = met$Group, Center = met$Center, Batch = met$Batch,
+             row.names = rownames(met))
+}
+
+## drop covariates that are constant / all-NA in a given subset
+usable_covariates <- function(meta, covs){
+  keep <- covs[covs %in% colnames(meta)]
+  keep <- keep[vapply(keep, function(cv){
+    v <- meta[[cv]]
+    if(all(is.na(v))) return(FALSE)
+    if(is.numeric(v)) var(v, na.rm = TRUE) > 0 else length(unique(na.omit(v))) > 1
+  }, logical(1))]
+  dropped <- setdiff(covs, keep)
+  if(length(dropped)) message("  dropping non-informative covariate(s): ",
+                              paste(dropped, collapse = ", "))
+  keep
+}
+```
+
+```{r load data,echo=FALSE,message=FALSE}
+# load the serum proteomics dataset 
+proteomics_serum = read_delim(file_pg_matrix,
+                              delim = "\t", escape_double = FALSE,
+                              trim_ws = TRUE, show_col_types = FALSE)
+
+ann_cols = c("Protein.Group","Protein.Names","Genes","First.Protein.Description",
+             "N.Sequences","N.Proteotypic.Sequences")
+run_cols = setdiff(colnames(proteomics_serum), ann_cols)
+
+cat("proteins:", nrow(proteomics_serum), " & MS runs:", length(run_cols), "\n")
+
+# protein annotation
+annotation = proteomics_serum %>%
+  select(all_of(intersect(ann_cols, colnames(proteomics_serum)))) %>%
+  mutate(Protein.Group = first_id(Protein.Group),
+         Genes         = first_id(Genes))
+
+# NA gene names -> use the UniProt accession
+cat("number of genes NA:", sum(is.na(annotation$Genes)), "\n")
+
+annotation$Genes = ifelse(is.na(annotation$Genes) | annotation$Genes == "",
+                          annotation$Protein.Group, annotation$Genes)
+
+# expression matrix, gene symbols as rownames
+expr_raw = as.matrix(proteomics_serum[, run_cols])
+rownames(expr_raw) = make.unique(annotation$Genes)
+annotation$Protein = rownames(expr_raw)
+expr_raw[expr_raw == 0] = NA          # DIA-NN writes 0 for "not quantified"
+
+# how many empty entries
+sum(is.na(expr_raw)); mean(is.na(expr_raw))
+str(expr_raw[1:5, 1:3])
+```
+
+### Sample annotation
+
+```{r sample annotation}
+meta_runs = read_excel(file_matrix_info) %>%
+  mutate(ParticipantCode = toupper(trimws(ParticipantCode)),
+         Run        = Matrix_name,
+         Center     = extract_center(ParticipantCode),
+         CenterName = unname(center_codes[Center]),
+         SampleID   = paste(ParticipantCode, Visit, sep = "_"),
+         Batch      = factor(Batch),
+         Visit      = factor(Visit, levels = visits))
+
+irregular = meta_runs %>% filter(is.na(Center)) %>% distinct(ParticipantCode)
+if(nrow(irregular)){
+  warning(nrow(irregular), " participant code(s) start with an unknown center code")
+  print(irregular)
+}
+
+## centers  with the number of runs per center
+meta_runs %>% count(Center, CenterName, name = "n_runs")
+
+## patient table: diagnosis group, age, sex, country
+if(!file.exists(file_clinical))
+  stop("patient table not found at ", file_clinical,
+       " it supplies the groups, age and sex")
+
+clin_raw = read_excel(file_clinical)
+cat("patient table:", nrow(clin_raw), "rows,", ncol(clin_raw), "columns\n")
+
+## pull out only the columns we need, under canonical names
+clin = tibble(
+  ParticipantCode = toupper(trimws(as.character(pick_col(clin_raw, clinical_cols["participant"])))),
+  Group   = harmonise_group(pick_col(clin_raw, clinical_cols["group"])),
+  Age     = suppressWarnings(as.numeric(pick_col(clin_raw, clinical_cols["age"]))),
+  Sex     = harmonise_sex(pick_col(clin_raw, clinical_cols["sex"])),
+  Country = as.character(pick_col(clin_raw, clinical_cols["country"])))
+
+## sampling date, used for the time between V0 and V1
+clin$SampleDate = to_date(pick_col(clin_raw, clinical_cols["sampledate"]))
+
+visit_clin = pick_col(clin_raw, clinical_cols["visit"])
+clin$Visit = if(is.null(visit_clin)) NA_character_ else harmonise_visit(visit_clin)
+
+## age from date of birth and sampling date, if the age column is absent/empty
+if(all(is.na(clin$Age))){
+  dob = pick_col(clin_raw, clinical_cols["dob"])
+  smp = pick_col(clin_raw, clinical_cols["sampledate"])
+  if(!is.null(dob) && !is.null(smp)){
+    clin$Age = as.numeric(difftime(as.Date(smp), as.Date(dob), units = "days")) / 365.25
+    message("Age computed from ", clinical_cols["dob"], " and ", clinical_cols["sampledate"])
+  }
+}
+
+## extra clinical variables, carried along untouched
+for(cl in clinical_extra){
+  x = pick_col(clin_raw, cl)
+  if(!is.null(x)) clin[[make.names(cl)]] = x
+}
+
+## which columns were actually found
+found = c(group = !all(is.na(clin$Group)), age = !all(is.na(clin$Age)),
+          sex = !all(is.na(clin$Sex)), country = !all(is.na(clin$Country)),
+          visit = !all(is.na(clin$Visit)))
+print(found)
+
+## labels that did not map onto one of the three groups / onto F-M / onto V0-V1
+bad_group = setdiff(unique(trimws(as.character(pick_col(clin_raw, clinical_cols["group"]))[is.na(clin$Group)])), NA)
+if(length(bad_group)){
+  warning("group label(s) not recognised: ", paste(bad_group, collapse = ", "),
+          " add them to harmonise_group()")
+}
+bad_visit = setdiff(unique(as.character(visit_clin)[is.na(clin$Visit)]), NA)
+if(length(bad_visit)) warning("visit label(s) not recognised: ", paste(bad_visit, collapse = ", "))
+bad_sex = setdiff(unique(as.character(pick_col(clin_raw, clinical_cols["sex"]))[is.na(clin$Sex)]), NA)
+if(length(bad_sex)) warning("sex label(s) not recognised: ", paste(bad_sex, collapse = ", "))
+
+## join per participant and visit when the visit is available 
+if(all(found["visit"])){
+  clin = clin %>% filter(Visit %in% visits)
+  by_cols = c("ParticipantCode", "Visit")
+  meta_runs$Visit = as.character(meta_runs$Visit)
+}else{
+  by_cols = "ParticipantCode"
+  clin = clin %>% select(-Visit)
+}
+
+## guard against duplicated keys blowing up the join
+dups = clin %>% count(across(all_of(by_cols))) %>% filter(n > 1)
+if(nrow(dups)){
+  warning(nrow(dups), " duplicated key(s) in the patient table, keeping the first row of each")
+  print(head(dups))
+  clin = clin %>% distinct(across(all_of(by_cols)), .keep_all = TRUE)
+}
+
+meta_runs = meta_runs %>% left_join(clin, by = by_cols)
+meta_runs$Visit = factor(meta_runs$Visit, levels = visits)
+message("patient table joined on: ", paste(by_cols, collapse = " + "))
+
+## participants of the proteomics run with no match in the patient table
+no_clin = meta_runs %>% filter(is.na(Group)) %>% distinct(ParticipantCode, Visit)
+if(nrow(no_clin)){
+  warning(nrow(no_clin), " sample(s) have no group in the patient table, dropped below")
+  print(no_clin)
+}
+table(meta_runs$Group, meta_runs$Visit, useNA = "ifany")
+
+## Country vs the center code taken from the participant code
+if(all(found["country"])){
+  print(with(meta_runs, table(Country, CenterName, useNA = "ifany")))
+}
+
+if(!all(found["age"]) || !all(found["sex"]))
+  warning("Age and/or Sex missing, they cannot be tested or adjusted for; ",
+          "everything else still runs")
+
+meta_runs = meta_runs %>%
+  mutate(Age        = suppressWarnings(as.numeric(Age)),
+         Sex        = factor(Sex, levels = c("F","M")),
+         Center     = factor(Center),
+         CenterName = factor(CenterName),
+         Group      = factor(Group, levels = group_levels))
+
+## match the runs of the matrix to the annotation
+meta_runs = meta_runs[match(run_cols, meta_runs$Run), ]
+stopifnot(identical(meta_runs$Run, colnames(expr_raw)))
+
+## drop QC / non-standard samples, unparsable codes and samples without a group
+keep = !meta_runs$ParticipantCode %in% drop_participants &
+  !is.na(meta_runs$Center) & !is.na(meta_runs$Group)
+cat("dropping", sum(!keep), "runs\n")
+## which runs are dropped, and why
+print(meta_runs[!keep, , drop = FALSE] %>%
+        mutate(reason = case_when(ParticipantCode %in% drop_participants ~ "in drop_participants",
+                                  is.na(Center) ~ "unknown center code",
+                                  TRUE ~ "no group in the patient table")) %>%
+        count(ParticipantCode, Visit, reason, name = "n_runs"), n = Inf)
+
+expr_raw  = expr_raw[, keep, drop = FALSE]
+meta_runs = meta_runs[keep, , drop = FALSE]
+
+## final overview
+table(meta_runs$Visit, meta_runs$Replicate)
+```
+
+### Design overview and confounding
+
+```{r design overview}
+samples_meta = meta_runs %>% filter(Replicate == 1)
+
+cat("samples:", nrow(samples_meta),
+    "& participants:", n_distinct(samples_meta$ParticipantCode), "\n")
+with(samples_meta, table(CenterName, Group))
+with(samples_meta, table(Visit, Group))
+for(v in visits){
+  print(with(samples_meta %>% filter(Visit == v), table(Batch, Group)))
+  print(with(samples_meta %>% filter(Visit == v), table(Batch, Center)))
+}
+
+# participants measured at both visits
+n_visits = samples_meta %>% count(ParticipantCode, name = "n_visits")
+sum(n_visits$n_visits == 2)
+```
+
+## Normalization
+
+`vsn` is applied at run level, i.e. before the technical replicates are averaged,
+so that both injections of a sample are put on the same scale.
+
+```{r normalization}
+if(norm_method == "vsn"){
+  expr_norm = suppressMessages(vsn::justvsn(expr_raw))
+}else{
+  expr_norm = limma::normalizeBetweenArrays(log2(expr_raw), method = "scale")
+}
+rownames(expr_norm) = rownames(expr_raw)
+
+meanSdPlot(expr_norm, plot = TRUE)
+```
+
+## Technical replicates
+
+```{r technical replicates}
+rep_counts = meta_runs %>% count(SampleID, name = "n_runs")
+table(rep_counts$n_runs)
+
+rep_cor = meta_runs %>%
+  filter(SampleID %in% rep_counts$SampleID[rep_counts$n_runs == 2]) %>%
+  group_by(SampleID) %>%
+  group_modify(~{
+    cols = match(.x$Run, colnames(expr_norm))
+    a = expr_norm[, cols[1]]; b = expr_norm[, cols[2]]
+    ok = !is.na(a) & !is.na(b)
+    tibble(r = cor(a[ok], b[ok]),
+           median_abs_diff = median(abs(a[ok] - b[ok])),
+           n_shared = sum(ok))}) %>% ungroup()
+
+summary(rep_cor$r)
+write.csv(rep_cor, "results/QC_technical_replicate_correlation.csv", row.names = FALSE)
+
+ggplot(rep_cor, aes(x = r)) +
+  geom_histogram(bins = 40, fill = "#4e66b1") + theme_few() +
+  labs(x = "Pearson r between the two injections", y = "samples",
+       title = "Technical replicate agreement")
+ggsave("plots/qc/technical_replicate_correlation.pdf", width = 11/2, height = 8/2, units = "in")
+
+# average the replicates on the normalized scale
+expr_sample = average_replicates(expr_norm, meta_runs$SampleID)
+
+meta = meta_runs %>%
+  select(SampleID, ParticipantCode, Visit, Group, Center, CenterName, Batch, Age, Sex,
+         any_of(c("SampleDate", make.names(clinical_extra)))) %>%
+  distinct() %>% as.data.frame()
+rownames(meta) = meta$SampleID
+meta = meta[colnames(expr_sample), ]
+stopifnot(identical(rownames(meta), colnames(expr_sample)))
+
+sum(meta$Visit == "V0")
+write.csv(expr_sample, "results/proteomics_serum_normalized.csv")
+write.csv(meta, "results/sample_metadata.csv", row.names = FALSE)
+```
+
+## Filtering and imputation
+
+V0 and V1 are filtered and imputed together, where both visits
+keep the same proteins, and the within-person change does not compare values that went through two
+separate filtering/imputation runs. 
+
+On top of the overall detection (>= `r round(100*min_detect_fraction)`% of the samples), a protein
+has to be detected in >= `r round(100*min_detect_batch)`% of the samples within
+>= `r round(100*min_batches_ok)`% of the MS batches (batches with fewer than `r batch_min_n` samples
+are not counted). 
+
+```{r filtering and imputation}
+## detection per batch, only batches with enough samples
+batch_detection = function(mat, batch){
+  big = names(which(table(batch) >= batch_min_n))
+  sapply(big, function(b) rowMeans(!is.na(mat[, batch == b, drop = FALSE])))
+}
+
+filter_proteins = function(mat, met, label){
+  detect  = rowMeans(!is.na(mat))
+  bd      = batch_detection(mat, met$Batch)
+  ok_over = detect >= min_detect_fraction
+  ok_bat  = rowMeans(bd >= min_detect_batch) >= min_batches_ok
+  keep    = ok_over & ok_bat
+  cat(label, ": ", sum(ok_over), " proteins pass the overall detection, ", sum(ok_over & !ok_bat),
+      " of them removed by the per-batch rule -> ", sum(keep), " / ", length(keep), " kept , ",
+      ncol(mat), " samples, ", ncol(bd), " batches counted\n", sep = "")
+  list(keep = keep, detection = detect, batch_detection = bd,
+       removed_batch = names(which(ok_over & !ok_bat)))
+}
+
+prepared = list(); filter_info = list()
+if(filter_scope == "joint"){
+  filter_info$joint = filter_proteins(expr_sample, meta, "V0 + V1")
+  mat_f_all = expr_sample[filter_info$joint$keep, , drop = FALSE]
+  mat_i_all = impute_matrix(mat_f_all, method = impute_method)
+}
+
+for(v in visits){
+  idx   = which(meta$Visit == v)
+  met_v = droplevels(meta[idx, , drop = FALSE])
+
+  if(filter_scope == "joint"){
+    mat_f = mat_f_all[, idx, drop = FALSE]
+    mat_i = mat_i_all[, idx, drop = FALSE]
+  }else{
+    filter_info[[v]] = filter_proteins(expr_sample[, idx, drop = FALSE], met_v, v)
+    mat_f = expr_sample[filter_info[[v]]$keep, idx, drop = FALSE]
+    mat_i = impute_matrix(mat_f, method = impute_method)
+  }
+
+  prepared[[v]] = list(filtered = mat_f, imputed = mat_i, meta = met_v,
+                       detection = rowMeans(!is.na(mat_f)))
+  cat(v, ":", nrow(mat_f), "proteins ,", ncol(mat_f), "samples , ",
+      round(100*mean(is.na(mat_f)), 1), "% of the values imputed\n")
+
+  write.csv(as.data.frame(mat_f), paste0("results/proteomics_serum_filtered_", v, ".csv"))
+  write.csv(as.data.frame(mat_i), paste0("results/proteomics_serum_imputed_", v, ".csv"))
+}
+
+## proteins that pass the overall detection but not the per-batch rule
+removed_batch = bind_rows(lapply(names(filter_info), function(n){
+  fl = filter_info[[n]]
+  if(!length(fl$removed_batch)) return(NULL)
+  bd = as.data.frame(round(100*fl$batch_detection[fl$removed_batch, , drop = FALSE]))
+  colnames(bd) = paste0("pct_detected_batch_", colnames(bd))
+  tibble(set = n, Protein = fl$removed_batch,
+         pct_detected_overall = round(100*fl$detection[fl$removed_batch])) %>% bind_cols(bd)
+})) 
+if(nrow(removed_batch)){
+  removed_batch = removed_batch %>%
+    left_join(annotation %>% select(Protein, Protein.Group, First.Protein.Description), by = "Protein")
+  print(removed_batch %>% select(set, Protein, pct_detected_overall, starts_with("pct_detected_batch_")))
+}
+write_xlsx(list(removed_by_batch_rule = removed_batch), "results/proteins_removed_batch_detection.xlsx")
+
+# proteins shared between the two visits after filtering
+length(intersect(rownames(prepared$V0$filtered), rownames(prepared$V1$filtered)))
+```
+
+## Overview: participants and proteins per visit
+
+```{r cohort overview}
+## participants and samples 
+samples_by_group = meta %>% count(Visit, Group, name = "n_samples") %>%
+  pivot_wider(names_from = Visit, values_from = n_samples, values_fill = 0)
+samples_by_group
+
+samples_by_center = meta %>% count(Visit, CenterName, Group, name = "n_samples") %>%
+  pivot_wider(names_from = Visit, values_from = n_samples, values_fill = 0)
+samples_by_center
+
+## who is measured at which visit
+participants_by_visit = meta %>%
+  distinct(ParticipantCode, Group, Visit) %>%
+  mutate(present = TRUE) %>%
+  pivot_wider(names_from = Visit, values_from = present, values_fill = FALSE) %>%
+  mutate(visits_measured = case_when(
+    V0 & V1 ~ "both visits",
+    V0      ~ "V0 only",
+    V1      ~ "V1 only"))
+
+participant_overlap = participants_by_visit %>%
+  count(Group, visits_measured, name = "n_participants") %>%
+  pivot_wider(names_from = visits_measured, values_from = n_participants, values_fill = 0) %>%
+  mutate(total = rowSums(across(where(is.numeric))))
+participant_overlap
+
+cat("\nparticipants in total      :", n_distinct(meta$ParticipantCode),
+    "\nmeasured at V0             :", sum(participants_by_visit$V0),
+    "\nmeasured at V1             :", sum(participants_by_visit$V1),
+    "\nmeasured at both visits    :", sum(participants_by_visit$V0 & participants_by_visit$V1), "\n")
+
+ggplot(participants_by_visit %>% count(Group, visits_measured),
+       aes(x = visits_measured, y = n, fill = Group)) +
+  geom_col(position = position_dodge(.8), width = .7) +
+  geom_text(aes(label = n), position = position_dodge(.8), vjust = -0.3, size = 3.2) +
+  scale_fill_manual(values = colors_group) + theme_few() +
+  labs(x = NULL, y = "participants", title = "Participants per visit and group")
+ggsave("plots/qc/participants_per_visit.pdf", width = 11/2, height = 8/2, units = "in")
+
+## proteins per visit, after filtering 
+prot_sets = lapply(visits, function(v) rownames(prepared[[v]]$filtered))
+names(prot_sets) = visits
+
+common_prot = Reduce(intersect, prot_sets)
+only_V0     = setdiff(prot_sets$V0, prot_sets$V1)
+only_V1     = setdiff(prot_sets$V1, prot_sets$V0)
+
+protein_overview = tibble(
+  set = c("in the matrix",
+          paste0("kept at ", visits),
+          "kept at both visits",
+          "kept at V0 only", "kept at V1 only",
+          "kept at either visit"),
+  n_proteins = c(nrow(expr_raw),
+                 vapply(prot_sets, length, integer(1)),
+                 length(common_prot),
+                 length(only_V0), length(only_V1),
+                 length(union(prot_sets$V0, prot_sets$V1))))
+protein_overview
+
+## which proteins differ between the visits
+proteins_differing = bind_rows(
+  tibble(Protein = only_V0, kept_at = "V0 only"),
+  tibble(Protein = only_V1, kept_at = "V1 only")) %>%
+  left_join(annotation %>% select(Protein, Protein.Group, First.Protein.Description),
+            by = "Protein")
+proteins_differing
+
+write_xlsx(list(samples_by_group    = samples_by_group,
+                samples_by_center   = samples_by_center,
+                participant_overlap = participant_overlap,
+                participants        = participants_by_visit,
+                protein_overview    = protein_overview,
+                proteins_differing  = proteins_differing),
+           "results/cohort_and_protein_overview.xlsx")
+```
+
+## Density plot
+
+```{r Visualization 1: Density plot}
+d  = reshape2::melt(log2(expr_raw)) %>% mutate(stage = "raw (log2)")
+d2 = reshape2::melt(expr_norm)      %>% mutate(stage = paste0("normalized (", norm_method, ")"))
+d3 = bind_rows(lapply(visits, function(v)
+  reshape2::melt(prepared[[v]]$filtered) %>% mutate(stage = paste0("filtered ", v))))
+d4 = bind_rows(lapply(visits, function(v)
+  reshape2::melt(prepared[[v]]$imputed) %>% mutate(stage = paste0("imputed ", v))))
+
+a = ggplot(d,  aes(x = value, group = Var2)) + geom_density(colour = "#4e66b1", linewidth = .2) +
+  theme_few() + ggtitle("raw data")
+b = ggplot(d2, aes(x = value, group = Var2)) + geom_density(colour = "darksalmon", linewidth = .2) +
+  theme_few() + ggtitle("normalized data")
+c = ggplot(bind_rows(d3, d4), aes(x = value, colour = stage)) + geom_density() +
+  theme_few() + scale_colour_few() + ggtitle("filtered and imputed data")
+
+ggarrange(a, b, c, ncol = 3, nrow = 1)
+ggsave(file = "plots/density.pdf", width = 11*1.5, height = 3, units = "in")
+```
+
+## Proteins quantified, and expression before vs after normalization
+
+```{r protein counts}
+## how many proteins are quantified in each run
+qc_counts = tibble(Run = colnames(expr_raw),
+                   n_proteins = colSums(!is.na(expr_raw)),
+                   median_log2 = apply(log2(expr_raw), 2, median, na.rm = TRUE)) %>%
+  left_join(meta_runs %>% select(Run, Group, Center, CenterName, Batch, Visit),
+            by = "Run")
+
+summary(qc_counts$n_proteins)
+
+p1 = ggplot(qc_counts, aes(x = Batch, y = n_proteins, fill = Batch)) +
+  geom_boxplot(outlier.size = .5) + scale_fill_manual(values = colors_batch) +
+  theme_few() + theme(legend.position = "none") +
+  labs(x = "batch", y = "proteins quantified per run", title = "by batch")
+p2 = ggplot(qc_counts, aes(x = Center, y = n_proteins, fill = Center)) +
+  geom_boxplot(outlier.size = .5) + scale_fill_manual(values = colors_center) +
+  theme_few() + theme(legend.position = "none") +
+  labs(x = "center", y = NULL, title = "by center")
+p3 = ggplot(qc_counts, aes(x = Group, y = n_proteins, fill = Group)) +
+  geom_boxplot(outlier.size = .5) + scale_fill_manual(values = colors_group) +
+  theme_few() + theme(legend.position = "none") +
+  labs(x = "group", y = NULL, title = "by group")
+ggarrange(p1, p2, p3, ncol = 3, widths = c(1.6, 1, 1))
+ggsave("plots/qc/proteins_per_run.pdf", width = 11, height = 3.5, units = "in")
+
+## how many proteins survive each step
+counts_steps = bind_rows(
+  tibble(step = "in the matrix", n_proteins = nrow(expr_raw)),
+  bind_rows(lapply(visits, function(v)
+    tibble(step = paste0("filtered ", v), n_proteins = nrow(prepared[[v]]$filtered)))))
+counts_steps
+
+## detection rate per protein
+ggplot(tibble(detected = rowMeans(!is.na(expr_raw))), aes(x = 100*detected)) +
+  geom_histogram(bins = 50, fill = "#4e66b1") +
+  geom_vline(xintercept = 100*min_detect_fraction, linetype = "dashed", colour = "red") +
+  theme_few() + labs(x = "% of protein quantification across samples",
+                     y = "proteins",
+                     title = "Detection rate (dashed line = filtering threshold)")
+ggsave("plots/qc/detection_rate.pdf", width = 11/2, height = 8/2, units = "in")
+```
+
+```{r heatmap before after normalization, message=FALSE}
+## samples ordered by batch then center, so batch structure is visible
+ord     = order(meta_runs$Batch, meta_runs$Center)
+ann_run = data.frame(Group = meta_runs$Group, Center = meta_runs$Center,
+                     Batch = meta_runs$Batch, row.names = meta_runs$Run)
+
+p = make_pheatmap(log2(expr_raw)[, ord], cluster_cols = FALSE, show_rownames = FALSE,
+                  main = "All protein groups, before normalization\n(runs ordered by batch and center)",
+                  value_label = "log2 raw intensity (grey = not quantified)",
+                  annotation_col = ann_run, annotation_colors = annotation_colours())
+save_pheatmap_pdf(p, "plots/qc/heatmap_before_normalization.pdf", width = 8, height = 6)
+
+p = make_pheatmap(expr_norm[, ord], cluster_cols = FALSE, show_rownames = FALSE,
+                  main = paste0("All protein groups, after normalization (", norm_method,
+                                ")\n(runs ordered by batch and center)"),
+                  value_label = paste0(norm_method, "-normalized log2 intensity (grey = not quantified)"),
+                  annotation_col = ann_run, annotation_colors = annotation_colours())
+save_pheatmap_pdf(p, "plots/qc/heatmap_after_normalization.pdf", width = 8, height = 6)
+
+## per-run medians before and after: normalization should flatten these
+med_cmp = bind_rows(
+  qc_counts %>% transmute(Run, Batch, Center, value = median_log2, stage = "before"),
+  tibble(Run = colnames(expr_norm), value = apply(expr_norm, 2, median, na.rm = TRUE)) %>%
+    left_join(meta_runs %>% select(Run, Batch, Center), by = "Run") %>%
+    mutate(stage = "after")) %>%
+  mutate(stage = factor(stage, levels = c("before","after")))
+
+ggplot(med_cmp, aes(x = Batch, y = value, fill = Batch)) +
+  geom_boxplot(outlier.size = .4) + facet_wrap(~stage, scales = "free_y") +
+  scale_fill_manual(values = colors_batch) + theme_few() +
+  theme(legend.position = "none") +
+  labs(x = "batch", y = "median log2 intensity per run",
+       title = "Per-run intensity level, before and after normalization")
+ggsave("plots/qc/median_intensity_before_after.pdf", width = 11, height = 4, units = "in")
+```
+
+## Heatmap
+
+```{r heatmap,echo=FALSE}
+for(v in visits){
+  d   = prepared[[v]]$imputed
+  met = prepared[[v]]$meta
+
+  ann_col     = heatmap_annotation(met)
+  ann_colours = annotation_colours()
+
+  # filtered + imputed values on their own scale
+  p = make_pheatmap(d, cluster_cols = TRUE, show_rownames = FALSE,
+                    main = paste0("All proteins after filtering and imputation - ", v),
+                    value_label = paste0(norm_method, "-normalized log2 intensity"),
+                    annotation_col = ann_col, annotation_colors = ann_colours)
+  save_pheatmap_pdf(p, filename = paste0("plots/heatmap_", v, "_intensity.pdf"))
+
+  # same data, centred and scaled per protein
+  p = make_pheatmap(t(scale(t(d))), cluster_cols = TRUE, show_rownames = FALSE,
+                    main = paste0("All proteins after filtering and imputation - ", v),
+                    value_label = "row z-score (per protein, across samples)",
+                    annotation_col = ann_col, annotation_colors = ann_colours)
+  save_pheatmap_pdf(p, filename = paste0("plots/heatmap_", v, "_zscore.pdf"))
+
+  # 100 most variable proteins
+  d2 = head(order(matrixStats::rowVars(d), decreasing = TRUE), 100)
+  p = make_pheatmap(t(scale(t(d[d2, ]))), cluster_cols = TRUE, show_rownames = TRUE,
+                    main = paste0("100 most variable proteins - ", v),
+                    value_label = "row z-score (per protein, across samples)",
+                    annotation_col = ann_col, annotation_colors = ann_colours)
+  save_pheatmap_pdf(p, filename = paste0("plots/heatmap_mostvar_", v, ".pdf"))
+}
+```
+
+## Covariate adjustment
+
+### PCA and covariate associations
+
+```{r covariate check PCA,echo=FALSE}
+pc_assoc_all = list()
+
+for(v in visits){
+  mat = prepared[[v]]$imputed
+  met = prepared[[v]]$meta
+
+  pca    = prcomp(t(mat), center = TRUE, scale. = FALSE)
+  varx   = pca$sdev^2 / sum(pca$sdev^2)
+  npc    = min(10, ncol(pca$x))
+  scores = as.data.frame(pca$x[, 1:npc, drop = FALSE])
+
+  terms_test = usable_covariates(met, c("Group", covariates_candidate))
+
+  assoc = expand.grid(PC = colnames(scores), term = terms_test,
+                      stringsAsFactors = FALSE) %>%
+    rowwise() %>%
+    mutate(p = {
+      y = scores[[PC]]; x = met[[term]]; ok = !is.na(x)
+      if(sum(ok) < 3) NA_real_ else {
+        f = summary(lm(y[ok] ~ x[ok]))$fstatistic
+        if(is.null(f)) NA_real_ else pf(f[1], f[2], f[3], lower.tail = FALSE)}},
+      R2 = {
+        y = scores[[PC]]; x = met[[term]]; ok = !is.na(x)
+        if(sum(ok) < 3) NA_real_ else summary(lm(y[ok] ~ x[ok]))$r.squared}) %>%
+    ungroup() %>%
+    mutate(Visit = v, var_explained_by_PC = varx[match(PC, colnames(scores))],
+           padj = p.adjust(p, "BH"))
+
+  pc_assoc_all[[v]] = assoc
+
+  # heatmap of -log10 p
+  hm = assoc %>% mutate(value = -log10(pmax(p, 1e-300))) %>%
+    select(PC, term, value) %>% pivot_wider(names_from = PC, values_from = value) %>%
+    column_to_rownames("term") %>% as.matrix()
+  p_hm = pheatmap::pheatmap(hm, cluster_rows = FALSE, cluster_cols = FALSE,
+                            display_numbers = round(hm, 1),
+                            color = colorRampPalette(c("white", "#4e66b1"))(100),
+                            main = paste0("-log10 p : PC ~ covariate (", v, ")"),
+                            silent = TRUE)
+  save_pheatmap_pdf(p_hm, paste0("plots/covariates/PC_covariate_association_", v, ".pdf"),
+                    width = 8, height = 4)
+
+  # PC1/PC2 coloured by each term, with the fixed palettes
+  pl = lapply(terms_test, function(f){
+    g = ggplot(cbind(scores, met), aes(x = PC1, y = PC2, colour = .data[[f]])) +
+      geom_point(size = 2, alpha = .8) + theme_few() +
+      labs(title = f, x = sprintf("PC1 (%.1f%%)", 100*varx[1]),
+           y = sprintf("PC2 (%.1f%%)", 100*varx[2]))
+    pal = palette_for(f)
+    if(!is.null(pal) && !is.numeric(met[[f]]))
+      g = g + scale_colour_manual(values = pal, na.value = "grey70", drop = FALSE)
+    g})
+  print(ggarrange(plotlist = pl, ncol = 2, nrow = ceiling(length(pl)/2)))
+  ggsave(paste0("plots/covariates/PCA_", v, ".pdf"),
+         width = 11, height = 4*ceiling(length(pl)/2), units = "in")
+}
+pc_assoc_all = bind_rows(pc_assoc_all)
+```
+
+### Per-protein variance explained
+
+```{r covariate check variance,echo=FALSE}
+partial_r2 = function(y, met, terms_all){
+  ok = complete.cases(met[, terms_all, drop = FALSE]) & !is.na(y)
+  if(sum(ok) < length(terms_all) + 3)
+    return(setNames(rep(NA_real_, length(terms_all)), terms_all))
+  d = droplevels(met[ok, , drop = FALSE]); yy = y[ok]
+  full = lm(as.formula(paste("yy ~", paste(terms_all, collapse = " + "))), data = d)
+  sse_full = sum(residuals(full)^2); sst = sum((yy - mean(yy))^2)
+  vapply(terms_all, function(tm){
+    rest = setdiff(terms_all, tm)
+    red  = if(length(rest)) lm(as.formula(paste("yy ~", paste(rest, collapse = " + "))), data = d)
+           else lm(yy ~ 1, data = d)
+    (sum(residuals(red)^2) - sse_full) / sst}, numeric(1))
+}
+
+varpart_all = list()
+for(v in visits){
+  mat = prepared[[v]]$imputed; met = prepared[[v]]$meta
+  terms_all = c("Group", usable_covariates(met, covariates_candidate))
+
+  vp = t(apply(mat, 1, partial_r2, met = met, terms_all = terms_all))
+  vp = as.data.frame(vp) %>% rownames_to_column("Protein") %>% mutate(Visit = v)
+  varpart_all[[v]] = vp
+
+  long = vp %>% pivot_longer(all_of(terms_all), names_to = "term", values_to = "partial_R2")
+  print(ggplot(long, aes(x = reorder(term, partial_R2, median, na.rm = TRUE),
+                         y = 100*partial_R2, fill = term)) +
+          geom_boxplot(outlier.size = .4) + coord_flip() + theme_few() +
+          labs(x = NULL, y = "variance explained per protein (%)",
+               title = paste0("Per-protein partial R2 (", v, ")")) +
+          theme(legend.position = "none"))
+  ggsave(paste0("plots/covariates/variance_explained_", v, ".pdf"),
+         width = 11/2, height = 8/2, units = "in")
+}
+varpart_all = bind_rows(varpart_all)
+```
+
+### Variables identified to adjust
+
+```{r covariate check recommendation,echo=FALSE}
+covariate_summary = varpart_all %>%
+  pivot_longer(-c(Protein, Visit), names_to = "term", values_to = "partial_R2") %>%
+  filter(!is.na(partial_R2)) %>%
+  group_by(Visit, term) %>%
+  summarise(median_pct = 100*median(partial_R2),
+            mean_pct   = 100*mean(partial_R2),
+            pct_proteins_over_5pct = 100*mean(partial_R2 > 0.05), .groups = "drop") %>%
+  left_join(pc_assoc_all %>% filter(PC %in% c("PC1","PC2","PC3")) %>%
+              group_by(Visit, term) %>%
+              summarise(min_p_PC1_3 = min(p, na.rm = TRUE), .groups = "drop"),
+            by = c("Visit","term")) %>%
+  mutate(recommendation = case_when(
+    term == "Group" ~ "variable of interest",
+    median_pct >= 2 | pct_proteins_over_5pct >= 10 |
+      (!is.na(min_p_PC1_3) & min_p_PC1_3 < 0.01) ~ "ADJUST",
+    TRUE ~ "no adjustment needed"))
+
+covariate_summary
+
+write_xlsx(list(recommendation     = covariate_summary,
+                PC_associations    = pc_assoc_all,
+                per_protein_R2     = varpart_all),
+           "results/covariate_check.xlsx")
+
+```
+
+### Batch effect beyond center
+
+Batch and center overlap strongly, so center is adjusted for and batch is not. Here batch is added
+on top of group, `r paste(covariates_adjust, collapse = " + ")`.
+
+```{r batch beyond center,echo=FALSE}
+batch_beyond_center = function(mat, met, covs, block = NULL){
+  covs = usable_covariates(met, setdiff(covs, "Batch"))
+  keep = complete.cases(met[, c("Group", "Batch", covs), drop = FALSE])
+  met  = droplevels(met[keep, , drop = FALSE]); mat = mat[, keep, drop = FALSE]
+
+  base = paste("~ Group", if(length(covs)) paste("+", paste(covs, collapse = " + ")) else "")
+  d0 = model.matrix(as.formula(base), data = met)
+  d1 = model.matrix(as.formula(paste(base, "+ Batch")), data = met)
+  ne = limma::nonEstimable(d1)
+  if(!is.null(ne)) d1 = d1[, setdiff(colnames(d1), ne), drop = FALSE]
+  batch_cols = setdiff(colnames(d1), colnames(d0))
+  if(!length(batch_cols)){ message("  batch fully nested in center, nothing left to test"); return(NULL) }
+
+  cor_b = NULL
+  if(!is.null(block)){
+    block = block[keep]
+    cor_b = limma::duplicateCorrelation(mat, d1, block = block)$consensus.correlation
+  }
+  fit = limma::eBayes(limma::lmFit(mat, d1, block = block, correlation = cor_b), trend = TRUE, robust = TRUE)
+  tt  = limma::topTable(fit, coef = batch_cols, number = Inf, sort.by = "none")
+
+  r2 = vapply(seq_len(nrow(mat)), function(i){
+    y = mat[i, ]; ok = !is.na(y)
+    rss = function(X) sum(lm.fit(X[ok, , drop = FALSE], y[ok])$residuals^2)
+    (rss(d0) - rss(d1)) / sum((y[ok] - mean(y[ok]))^2)}, numeric(1))
+
+  ## PCs of what is left after group and covariates
+  res = residuals(limma::lmFit(mat, d0), mat); res[is.na(res)] = 0
+  pca = prcomp(t(res))
+  pc_assoc = tibble(PC = colnames(pca$x)[1:min(5, ncol(pca$x))]) %>%
+    rowwise() %>%
+    mutate(var_explained = (pca$sdev^2 / sum(pca$sdev^2))[match(PC, colnames(pca$x))],
+           p_batch = anova(lm(pca$x[, PC] ~ met$Batch))[1, 5]) %>% ungroup()
+
+  list(table = tibble(Protein = rownames(mat), F = tt$F, pvalue = tt$P.Value, padj = tt$adj.P.Val,
+                      partial_R2_batch = r2) %>% arrange(pvalue),
+       pc_assoc = pc_assoc,
+       scores = data.frame(pca$x[, 1:2], Batch = met$Batch, Center = met$Center),
+       n_batch_terms = length(batch_cols), dropped = ne)
+}
+
+batch_check = list()
+for(v in visits){
+  batch_check[[v]] = batch_beyond_center(prepared[[v]]$imputed, prepared[[v]]$meta, covariates_adjust)
+}
+
+batch_summary = bind_rows(lapply(names(batch_check), function(v){
+  b = batch_check[[v]]; if(is.null(b)) return(NULL)
+  tibble(Visit = v, batch_terms_tested = b$n_batch_terms,
+         batch_terms_not_estimable = length(b$dropped),
+         n_proteins_p05 = sum(b$table$pvalue < .05),
+         n_proteins_fdr = sum(b$table$padj < alpha_fdr),
+         pct_proteins_fdr = round(100*mean(b$table$padj < alpha_fdr), 1),
+         median_partial_R2_pct = round(100*median(b$table$partial_R2_batch), 2),
+         pct_proteins_R2_over_5pct = round(100*mean(b$table$partial_R2_batch > .05), 1),
+         residual_PCs_with_batch = paste(b$pc_assoc$PC[b$pc_assoc$p_batch < .01], collapse = ", "))
+}))
+batch_summary
+
+for(v in names(batch_check)){
+  b = batch_check[[v]]; if(is.null(b)) next
+  p1 = ggplot(b$table, aes(x = pvalue)) + geom_histogram(bins = 40, fill = "#4e66b1", boundary = 0) +
+    theme_few() + labs(x = "p-value, batch terms (F-test)", y = "proteins",
+                       title = paste0(v, ": batch after group + ", paste(covariates_adjust, collapse = " + ")))
+  p2 = ggplot(b$scores, aes(x = PC1, y = PC2, colour = Batch, shape = Center)) +
+    geom_point(size = 2, alpha = .8) + scale_colour_manual(values = colors_batch) + theme_few() +
+    labs(title = paste0(v, ": residual PCs, coloured by batch"))
+  print(ggarrange(p1, p2, ncol = 2, widths = c(1, 1.3)))
+  ggsave(paste0("plots/covariates/batch_beyond_center_", v, ".pdf"), width = 12, height = 4.5, units = "in")
+}
+
+write_xlsx(c(list(summary = batch_summary),
+             unlist(lapply(names(batch_check), function(v) if(!is.null(batch_check[[v]]))
+               setNames(list(batch_check[[v]]$table, batch_check[[v]]$pc_assoc),
+                        paste0(v, c("_per_protein", "_PC_association")))), recursive = FALSE)),
+           "results/batch_beyond_center.xlsx")
+```
+
+## Overview of samples per center and batch
+
+```{r center batch overview,echo=FALSE}
+## counts 
+for(v in visits){
+  met = meta %>% filter(Visit == v) %>% droplevels()
+
+  cat("\nsamples per center x batch:\n")
+  print(addmargins(table(Center = met$Center, Batch = met$Batch)))
+
+  cat("\nsamples per center x group:\n")
+  print(addmargins(table(Center = met$Center, Group = met$Group)))
+
+  cat("\nsamples per batch x group:\n")
+  print(addmargins(table(Batch = met$Batch, Group = met$Group)))
+}
+
+##how nested is batch within center? 
+nesting = meta %>%
+  group_by(Visit, Batch) %>%
+  summarise(n_samples       = n(),
+            n_centers       = n_distinct(Center),
+            main_center     = names(which.max(table(Center))),
+            pct_main_center = round(100 * max(table(Center)) / n(), 1),
+            .groups = "drop")
+print(nesting, n = 50)
+sum(nesting$n_centers == 1)
+sum(nesting$pct_main_center >= 90)
+
+## centers spread over how many batches
+meta %>% group_by(Visit, Center) %>%
+  summarise(n_samples = n(), n_batches = n_distinct(Batch), .groups = "drop") %>%
+  print(n = 50)
+
+cb = meta %>% count(Visit, Center, Batch, name = "n_samples")
+
+ggplot(cb, aes(x = Batch, y = Center, fill = n_samples)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = n_samples), size = 3) +
+  facet_wrap(~Visit, ncol = 1, scales = "free_x") +
+  scale_fill_gradient(low = "#EAF0F6", high = "#0072B2") +
+  theme_few() +
+  labs(title = "Samples per center and batch",
+       x = "batch", y = "center", fill = "samples")
+ggsave("plots/qc/center_by_batch.pdf", width = 8, height = 6, units = "in")
+
+## center composition of each batch
+ggplot(cb, aes(x = Batch, y = n_samples, fill = Center)) +
+  geom_col() + facet_wrap(~Visit, ncol = 1, scales = "free_x") +
+  scale_fill_manual(values = colors_center) + theme_few() +
+  labs(title = "Center composition of each batch", x = "batch", y = "samples")
+ggsave("plots/qc/batch_composition.pdf", width = 8, height = 6, units = "in")
+
+## group composition of each batch 
+ggplot(meta %>% count(Visit, Batch, Group, name = "n_samples"),
+       aes(x = Batch, y = n_samples, fill = Group)) +
+  geom_col() + facet_wrap(~Visit, ncol = 1, scales = "free_x") +
+  scale_fill_manual(values = colors_group) + theme_few() +
+  labs(title = "Group composition of each batch", x = "batch", y = "samples")
+ggsave("plots/qc/batch_group_composition.pdf", width = 8, height = 6, units = "in")
+```
+
+## UMAP
+
+```{r UMAP,echo=FALSE}
+set.seed(9)
+
+UMAP_density_plot = function(data, ggtitle, legend_name, labels,
+                             file_location, colour_set){
+  umap_out  = umap::umap(data)
+  umap_plot = as.data.frame(umap_out$layout)
+  umap_plot$group = labels
+
+  p1 = ggplot(umap_plot) + geom_point(aes(x = V1, y = V2, color = as.factor(group))) +
+    ggtitle(ggtitle) + theme_few() +
+    scale_color_manual(name = legend_name,
+                       labels = levels(as.factor(umap_plot$group)),
+                       values = colour_set)
+  xdens = axis_canvas(p1, axis = "x") +
+    geom_density(data = umap_plot, aes(x = V1, fill = group, colour = group), alpha = .3) +
+    scale_fill_manual(values = colour_set) + scale_colour_manual(values = colour_set)
+  ydens = axis_canvas(p1, axis = "y", coord_flip = TRUE) +
+    geom_density(data = umap_plot, aes(x = V2, fill = group, colour = group), alpha = .3) +
+    coord_flip() + scale_fill_manual(values = colour_set) + scale_colour_manual(values = colour_set)
+
+  print(p1 %>% insert_xaxis_grob(xdens, grid::unit(1,"in"), position = "top") %>%
+          insert_yaxis_grob(ydens, grid::unit(1,"in"), position = "right") %>% ggdraw())
+  ggsave(file_location, width = 11/2, height = 8/2, units = "in")
+  p1
+}
+
+for(v in visits){
+  d   = t(prepared[[v]]$imputed)
+  met = prepared[[v]]$meta
+
+  UMAP_density_plot(d, paste0("UMAP with disease status labels\n", v),
+                    "Disease status", met$Group,
+                    paste0("plots/UMAP_group_", v, ".pdf"),
+                    colors_group)
+
+  UMAP_density_plot(d, paste0("UMAP with center labels\n", v),
+                    "Center", met$CenterName,
+                    paste0("plots/UMAP_center_", v, ".pdf"),
+                    colors_center_name)
+
+  UMAP_density_plot(d, paste0("UMAP with batch labels\n", v),
+                    "Batch", met$Batch,
+                    paste0("plots/UMAP_batch_", v, ".pdf"),
+                    colors_batch)
+}
+```
+
+### UMAP after removing age, sex and center
+
+Same UMAPs, on the data with the effect of `r paste(covariates_adjust, collapse = ", ")` removed
+(`limma::removeBatchEffect`).
+
+```{r UMAP adjusted,echo=FALSE}
+set.seed(9)
+
+adjust_covariates = function(mat, met, covs = covariates_adjust){
+  covs = usable_covariates(met, covs)
+  ok   = complete.cases(met[, c("Group", covs), drop = FALSE])
+  if(any(!ok)) message("  ", sum(!ok), " sample(s) with a missing covariate left out")
+  met    = droplevels(met[ok, , drop = FALSE])
+  cov_mm = model.matrix(reformulate(covs), data = met)[, -1, drop = FALSE]
+  list(mat  = limma::removeBatchEffect(mat[, ok, drop = FALSE], covariates = cov_mm,
+                                       design = model.matrix(~ Group, data = met)),
+       meta = met)
+}
+
+adj_tag = paste(covariates_adjust, collapse = ", ")
+for(v in visits){
+  a   = adjust_covariates(prepared[[v]]$imputed, prepared[[v]]$meta)
+  d   = t(a$mat)
+  met = a$meta
+
+  UMAP_density_plot(d, paste0("UMAP with disease status labels\n", v, ", without ", adj_tag),
+                    "Disease status", met$Group,
+                    paste0("plots/UMAP_group_", v, "_adjusted.pdf"),
+                    colors_group)
+
+  UMAP_density_plot(d, paste0("UMAP with center labels\n", v, ", without ", adj_tag),
+                    "Center", met$CenterName,
+                    paste0("plots/UMAP_center_", v, "_adjusted.pdf"),
+                    colors_center_name)
+
+  UMAP_density_plot(d, paste0("UMAP with batch labels\n", v, ", without ", adj_tag),
+                    "Batch", met$Batch,
+                    paste0("plots/UMAP_batch_", v, "_adjusted.pdf"),
+                    colors_batch)
+}
+```
+
+## Differential expression
+
+Two versions: without covariates (`unadjusted`)
+and adjusted for `covariates_adjust` (`adjusted`). Each models gives all three
+pairwise contrasts **ALS vs CTRL**, **PGMC vs CTRL** and **ALS vs PGMC** 
+reported both as p-value and BH-adjusted FDR for each visit independently.
+
+```{r differential expression,echo=FALSE}
+run_limma = function(mat, met, covs = character(0), annot = annotation){
+
+  covs = usable_covariates(met, covs)
+
+  # samples with a missing covariate value cannot enter the model
+  keep = complete.cases(met[, c("Group", covs), drop = FALSE])
+  if(any(!keep)) message("  ", sum(!keep), " sample(s) dropped for missing covariates")
+  met = droplevels(met[keep, , drop = FALSE]); mat = mat[, keep, drop = FALSE]
+
+  form = as.formula(paste("~ 0 + Group",
+                          if(length(covs)) paste("+", paste(covs, collapse = " + ")) else ""))
+  design = model.matrix(form, data = met)
+  colnames(design) = make.names(colnames(design))
+
+  ne = limma::nonEstimable(design)
+  if(!is.null(ne)) stop("design not full rank; non-estimable: ", paste(ne, collapse = ", "),
+                        " , drop one of the confounded covariates")
+
+  present = levels(met$Group)
+  cont_defs = c()
+  if(all(c("ALS","CTRL")  %in% present)) cont_defs["ALS_CTRL"]  = "GroupALS-GroupCTRL"
+  if(all(c("PGMC","CTRL") %in% present)) cont_defs["PGMC_CTRL"] = "GroupPGMC-GroupCTRL"
+  if(all(c("ALS","PGMC")  %in% present)) cont_defs["ALS_PGMC"]  = "GroupALS-GroupPGMC"
+  cm = limma::makeContrasts(contrasts = unname(cont_defs), levels = design)
+  colnames(cm) = names(cont_defs)
+
+  fit   = limma::lmFit(mat, design)
+  fit_c = limma::eBayes(limma::contrasts.fit(fit, cm), trend = TRUE, robust = TRUE)
+
+  stats_tbl = map(colnames(cm), function(cn){
+    tt = limma::topTable(fit_c, coef = cn, number = Inf, sort.by = "none")
+    tibble(Protein = rownames(tt),
+           !!paste0("log2FC_", cn) := tt$logFC,
+           !!paste0("t_", cn)      := tt$t,
+           !!paste0("pvalue_", cn) := tt$P.Value,
+           !!paste0("padj_",   cn) := tt$adj.P.Val)}) %>%
+    reduce(full_join, by = "Protein")
+
+  means = map_dfc(present, function(g)
+    tibble(!!paste0("mean_", g) := rowMeans(mat[, met$Group == g, drop = FALSE], na.rm = TRUE))) %>%
+    mutate(Protein = rownames(mat))
+
+  # covariate-adjusted expression matrix
+  adj_mat = mat
+  if(length(covs)){
+    cov_mm = model.matrix(as.formula(paste("~", paste(c("1", covs), collapse = " + "))),
+                          data = met)[, -1, drop = FALSE]
+    adj_mat = limma::removeBatchEffect(mat, covariates = cov_mm,
+                                       design = model.matrix(~ Group, data = met))
+  }
+
+  res = means %>% left_join(stats_tbl, by = "Protein") %>%
+    left_join(annot %>% select(Protein, Protein.Group, Protein.Names,
+                               First.Protein.Description), by = "Protein") %>%
+    relocate(Protein, Protein.Group)
+
+  list(table = res, fit = fit_c, design = design, meta = met,
+       adjusted_matrix = adj_mat, n_per_group = table(met$Group), covariates = covs)
+}
+
+comparisons = list(
+  ALS_CTRL  = list(up = "ALS",  down = "CTRL", label = "ALS vs CTRL"),
+  PGMC_CTRL = list(up = "PGMC", down = "CTRL", label = "PGMC vs CTRL"),
+  ALS_PGMC  = list(up = "ALS",  down = "PGMC", label = "ALS vs PGMC"))
+
+DE_results = list()
+for(v in visits){
+  message("", v, "")
+  mat = prepared[[v]]$imputed; met = prepared[[v]]$meta
+
+  message(" unadjusted")
+  DE_results[[v]]$unadjusted = run_limma(mat, met, covs = character(0))
+  message(" adjusted for: ", paste(covariates_adjust, collapse = " + "))
+  DE_results[[v]]$adjusted   = run_limma(mat, met, covs = covariates_adjust)
+
+  print(DE_results[[v]]$unadjusted$n_per_group)
+}
+
+## how many proteins pass each threshold, in each version
+de_counts = expand.grid(Visit = visits, model = c("unadjusted","adjusted"),
+                        comparison = names(comparisons),
+                        stringsAsFactors = FALSE) %>%
+  rowwise() %>%
+  mutate(tbl = list(DE_results[[Visit]][[model]]$table),
+         n_pvalue = sum(tbl[[paste0("pvalue_", comparison)]] < alpha_pvalue, na.rm = TRUE),
+         n_fdr    = sum(tbl[[paste0("padj_",   comparison)]] < alpha_fdr,    na.rm = TRUE)) %>%
+  select(-tbl) %>% ungroup()
+de_counts
+
+## export: one sheet per comparison, per visit and model
+for(v in visits){
+  for(model in c("unadjusted","adjusted")){
+    tbl = DE_results[[v]][[model]]$table
+    sheets = lapply(names(comparisons), function(cn)
+      tbl %>% select(Protein, Protein.Group, starts_with("mean_"),
+                     ends_with(paste0("_", cn)),
+                     Protein.Names, First.Protein.Description) %>%
+        arrange(.data[[paste0("pvalue_", cn)]]))
+    names(sheets) = names(comparisons)
+    sheets$all_comparisons = tbl
+    write_xlsx(sheets, paste0("results/DE_", v, "_", model, ".xlsx"))
+  }
+}
+
+DE_results$V0$adjusted$table %>% arrange(pvalue_ALS_CTRL) %>% head(15)
+```
+
+## Volcano plots
+
+```{r volcano functions,echo=FALSE}
+add_DE_flag <- function(df, lfc, sig, up, down, alpha){
+  df %>%
+    mutate(log10_sig = -log10(.data[[sig]]),
+           DE = case_when(
+             .data[[sig]] < alpha & .data[[lfc]] > 0 ~ up,
+             .data[[sig]] < alpha & .data[[lfc]] < 0 ~ down,
+             TRUE ~ "ns"))
+}
+
+volcano_plot <- function(df, log2fc, title, threshold, colors,
+                         sig_type = c("FDR", "p-value"), max_labels = 30){
+
+  sig_type = match.arg(sig_type)
+
+  x_max = max(df[[log2fc]], na.rm = TRUE); x_min = min(df[[log2fc]], na.rm = TRUE)
+  y_max = max(df$log10_sig, na.rm = TRUE)
+  label_x_pos = x_min + (x_max - x_min) * 0.05
+  label_y_pos = -log10(threshold) - (y_max * 0.02)
+
+  # label the most significant hits only, so the plot stays readable
+  labelled = df %>% filter(DE != "ns") %>% arrange(desc(log10_sig)) %>% head(max_labels)
+
+  ## colours are ordered (down, ns, up); counts relative to the first group of the comparison
+  n_up   = sum(df$DE != "ns" & df[[log2fc]] > 0, na.rm = TRUE)
+  n_down = sum(df$DE != "ns" & df[[log2fc]] < 0, na.rm = TRUE)
+  counts_txt = paste0("up-regulated in ", names(colors)[3], ": ", n_up,
+                      "   |   down-regulated in ", names(colors)[3], ": ", n_down)
+
+  ylab_txt = if(sig_type == "FDR") expression("-log"[10]*"(adjusted p-value)")
+             else                  expression("-log"[10]*"(p-value)")
+
+  ggplot(df, aes(x = .data[[log2fc]], y = .data[["log10_sig"]])) +
+    geom_point(aes(color = DE, size = log10_sig), alpha = .75) +
+    geom_text_repel(data = labelled, aes(label = Protein), max.overlaps = 40, size = 4) +
+    geom_hline(yintercept = -log10(threshold), linetype = "dashed", color = "darkgrey") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "darkgrey") +
+    scale_color_manual(values = colors, name = paste0(sig_type, " < ", threshold)) +
+    annotate("text", x = label_x_pos, y = label_y_pos,
+             label = paste0(sig_type, " = ", threshold),
+             color = "darkgrey", size = 5, hjust = 0) +
+    theme_minimal() + labs(title = title, subtitle = counts_txt) +
+    scale_size_continuous(range = c(2, 7)) +
+    ylab(ylab_txt) + xlab(expression("log"[2]*"(fold-change)")) +
+    labs(size = paste0("-log10(", sig_type, ")")) +
+    theme(text = element_text(size = 15), axis.title = element_text(size = 18),
+          axis.text = element_text(size = 16),
+          plot.title = element_text(size = 16, hjust = .5, face = "bold"),
+          plot.subtitle = element_text(size = 13, hjust = .5),
+          legend.title = element_text(size = 14), legend.text = element_text(size = 13))
+}
+```
+
+```{r volcano plots,echo=FALSE}
+## the four versions asked for: covariate-adjusted or not, thresholded on the
+## nominal p-value or on the FDR
+de_versions = list(
+  unadjusted_pvalue = list(model = "unadjusted", sig = "pvalue", type = "p-value", alpha = alpha_pvalue),
+  unadjusted_FDR    = list(model = "unadjusted", sig = "padj",   type = "FDR",     alpha = alpha_fdr),
+  adjusted_pvalue   = list(model = "adjusted",   sig = "pvalue", type = "p-value", alpha = alpha_pvalue),
+  adjusted_FDR      = list(model = "adjusted",   sig = "padj",   type = "FDR",     alpha = alpha_fdr))
+
+volcano_plots = list()
+
+for(v in visits){
+  for(version in names(de_versions)){
+
+    cfg = de_versions[[version]]
+    tbl = DE_results[[v]][[cfg$model]]$table
+
+    file_path = paste0("plots/volcano_plots/volcano_", v, "_", version, ".pdf")
+    message("creating: ", file_path)
+    pdf(file_path, width = 10, height = 8)
+
+    ## every comparison: ALS vs CTRL, PGMC vs CTRL and ALS vs PGMC
+    for(cn in names(comparisons)){
+      spec = comparisons[[cn]]
+      if(!paste0("log2FC_", cn) %in% colnames(tbl)){
+        warning("contrast ", cn, " not available at ", v); next
+      }
+
+      df = tbl %>%
+        select(Protein, Protein.Group, starts_with(paste0("log2FC_", cn)),
+               paste0("pvalue_", cn), paste0("padj_", cn)) %>%
+        add_DE_flag(lfc = paste0("log2FC_", cn), sig = paste0(cfg$sig, "_", cn),
+                    up = spec$up, down = spec$down, alpha = cfg$alpha)
+
+      p = volcano_plot(df, paste0("log2FC_", cn),
+                       title = paste0(spec$label, " - ", v, " (", cfg$model, ", ",
+                                      cfg$type, " < ", cfg$alpha, ")"),
+                       threshold = cfg$alpha, colors = colors_volcano[[cn]],
+                       sig_type = cfg$type)
+      print(p)
+      volcano_plots[[v]][[version]][[cn]] = p
+    }
+    dev.off()
+  }
+}
+
+## all three comparisons shown inline, per visit, for the adjusted models
+for(v in visits){
+  for(version in c("adjusted_pvalue", "adjusted_FDR")){
+    for(cn in names(comparisons)) print(volcano_plots[[v]][[version]][[cn]])
+  }
+}
+```
+
+## Signed p-value plots
+
+```{r signed functions,echo=FALSE}
+## signed -log10 significance for one comparison.
+## `use_fdr = TRUE` thresholds and plots the FDR, FALSE the nominal p-value.
+compute_signed <- function(df, logfc_col, comp_name, up, down,
+                           alpha_threshold = 0.1, use_fdr = TRUE){
+
+  sig_col = if(use_fdr) paste0("padj_", comp_name) else paste0("pvalue_", comp_name)
+
+  df %>%
+    add_DE_flag(lfc = logfc_col, sig = sig_col, up = up, down = down,
+                alpha = alpha_threshold) %>%
+    mutate(signed = sign(.data[[logfc_col]]) * log10_sig) %>%
+    select(Protein, Protein.Group, signed, DE) %>%
+    rename(!!paste0("signed_", comp_name) := signed,
+           !!paste0("DE_", comp_name) := DE)
+}
+
+classify_ALS_PGMC_CTRL <- function(df){
+  df %>% mutate(DE_new = case_when(
+    DE_ALS_CTRL == "ALS"  & DE_PGMC_CTRL == "PGMC" ~ "ALS and PGMC",
+    DE_ALS_CTRL == "CTRL" & DE_PGMC_CTRL == "CTRL" ~ "CTRL sign. both",
+    DE_ALS_CTRL  == "CTRL" ~ "CTRL",
+    DE_ALS_CTRL  == "ALS"  ~ "ALS",
+    DE_PGMC_CTRL == "CTRL" ~ "CTRL",
+    DE_PGMC_CTRL == "PGMC" ~ "PGMC",
+    TRUE ~ "ns"))
+}
+
+classify_ALS_PGMC <- function(df){
+  df %>% mutate(DE_new = case_when(
+    DE_ALS_CTRL == "ALS"  & DE_ALS_PGMC == "ALS"  ~ "ALS sign. both",
+    DE_ALS_CTRL == "CTRL" & DE_ALS_PGMC == "PGMC" ~ "CTRL and PGMC",
+    DE_ALS_CTRL == "CTRL" ~ "CTRL",
+    DE_ALS_CTRL == "ALS"  ~ "ALS",
+    DE_ALS_PGMC == "ALS"  ~ "ALS",
+    DE_ALS_PGMC == "PGMC" ~ "PGMC",
+    TRUE ~ "ns"))
+}
+
+signed_plot <- function(data, xvar, yvar, title, colors, alpha = 0.1,
+                        sig_type = "FDR", max_labels = 40){
+
+  line_pos = -log10(alpha)
+
+  ## label the proteins furthest from the origin, so the figure stays readable
+  label_subset = data %>% filter(DE_new != "ns") %>%
+    mutate(.dist = sqrt(.data[[xvar]]^2 + .data[[yvar]]^2)) %>%
+    arrange(desc(.dist)) %>% head(max_labels)
+
+  get_groups = function(v) strsplit(gsub("signed_", "", v), "_")[[1]]
+  groups_x = get_groups(xvar); groups_y = get_groups(yvar)
+
+  x_title = paste0("signed -log10 ", sig_type, " (", groups_x[1], " vs ", groups_x[2], ")")
+  y_title = paste0("signed -log10 ", sig_type, " (", groups_y[1], " vs ", groups_y[2], ")")
+
+  limit_val   = max(abs(c(data[[xvar]], data[[yvar]])), na.rm = TRUE) * 1.1
+  x_arrow_pos = -limit_val * 1.40
+  y_arrow_pos = -limit_val * 1.42
+
+  p = ggplot(data, aes(x = .data[[xvar]], y = .data[[yvar]])) +
+    geom_point(aes(colour = DE_new), size = 2.25, alpha = .4)
+
+  if(nrow(label_subset) > 0){
+    p = p + geom_point(data = label_subset, aes(colour = DE_new), size = 3, alpha = 1) +
+      geom_text_repel(data = label_subset, aes(label = Protein), color = "black",
+                      max.overlaps = 40, size = 3.5, fontface = "bold", box.padding = .5)
+  }
+
+  p = p +
+    geom_vline(xintercept = c(line_pos, -line_pos), linetype = "dashed", colour = "grey", alpha = .6) +
+    geom_hline(yintercept = c(line_pos, -line_pos), linetype = "dashed", colour = "grey", alpha = .6) +
+    scale_colour_manual(values = colors, name = paste0("Significance (", sig_type, " < ", alpha, ")")) +
+    theme_classic(base_size = 12) +
+    labs(title = title, x = x_title, y = y_title) +
+    theme(plot.title   = element_text(hjust = .5, face = "bold", size = 13, margin = margin(b = 10)),
+          axis.title   = element_text(size = 11),
+          axis.title.x = element_text(margin = margin(t = 8, b = 32)),
+          axis.title.y = element_text(margin = margin(r = 8, l = 38)),
+          legend.title = element_text(face = "bold", size = 10),
+          plot.margin  = margin(t = 5, r = 5, b = 10, l = 10)) +
+    coord_cartesian(clip = "off", xlim = c(-limit_val, limit_val), ylim = c(-limit_val, limit_val))
+
+  p +
+    annotate("segment", x = line_pos, xend = limit_val*.8, y = x_arrow_pos, yend = x_arrow_pos,
+             arrow = arrow(length = unit(.12, "cm")), colour = "grey30", linewidth = .6) +
+    annotate("text", x = (line_pos + limit_val*.8)/2, y = x_arrow_pos, label = groups_x[1],
+             size = 3.8, fontface = "bold.italic", vjust = 1.4) +
+    annotate("segment", x = -line_pos, xend = -limit_val*.8, y = x_arrow_pos, yend = x_arrow_pos,
+             arrow = arrow(length = unit(.12, "cm")), colour = "grey30", linewidth = .6) +
+    annotate("text", x = (-line_pos - limit_val*.8)/2, y = x_arrow_pos, label = groups_x[2],
+             size = 3.8, fontface = "bold.italic", vjust = 1.4) +
+    annotate("segment", x = y_arrow_pos, xend = y_arrow_pos, y = line_pos, yend = limit_val*.8,
+             arrow = arrow(length = unit(.12, "cm")), colour = "grey30", linewidth = .6) +
+    annotate("text", x = y_arrow_pos, y = (line_pos + limit_val*.8)/2, label = groups_y[1],
+             angle = 90, size = 3.8, fontface = "bold.italic", vjust = -1.1) +
+    annotate("segment", x = y_arrow_pos, xend = y_arrow_pos, y = -line_pos, yend = -limit_val*.8,
+             arrow = arrow(length = unit(.12, "cm")), colour = "grey30", linewidth = .6) +
+    annotate("text", x = y_arrow_pos, y = (-line_pos - limit_val*.8)/2, label = groups_y[2],
+             angle = 90, size = 3.8, fontface = "bold.italic", vjust = -1.1)
+}
+```
+
+```{r signed plots,echo=FALSE}
+signed_tables = list()
+signed_plots  = list()
+
+for(v in visits){
+  for(version in names(de_versions)){
+
+    cfg = de_versions[[version]]
+    tbl = DE_results[[v]][[cfg$model]]$table
+    use_fdr = cfg$sig == "padj"
+    tag = paste0(v, "_", version)
+    ttl = paste0(" (", v, ", ", cfg$model, ", ", cfg$type, " < ", cfg$alpha, ")")
+
+    ### ALS vs CTRL  x  PGMC vs CTRL   -> the "ALS and PGMC vs CTRL" figure
+    if(all(c("log2FC_ALS_CTRL","log2FC_PGMC_CTRL") %in% colnames(tbl))){
+
+      df1 = compute_signed(tbl, "log2FC_ALS_CTRL",  "ALS_CTRL",
+                           up = "ALS",  down = "CTRL",
+                           alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+      df2 = compute_signed(tbl, "log2FC_PGMC_CTRL", "PGMC_CTRL",
+                           up = "PGMC", down = "CTRL",
+                           alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+
+      merged = inner_join(df1, df2, by = c("Protein","Protein.Group")) %>%
+        classify_ALS_PGMC_CTRL()
+
+      p = signed_plot(merged, "signed_ALS_CTRL", "signed_PGMC_CTRL",
+                      paste0("ALS vs CTRL + PGMC vs CTRL", ttl),
+                      colors, alpha = cfg$alpha, sig_type = cfg$type)
+      ggsave(paste0("plots/signed_plots/signed_ALSvsCTRL_PGMCvsCTRL_", tag, ".pdf"),
+             p, width = 7, height = 6)
+
+      signed_plots[[v]][[version]]$ALS_PGMC_vs_CTRL = p
+      signed_tables[[paste0("ALS_PGMC_vs_CTRL_", tag)]] = merged
+    }
+
+    ### ALS vs CTRL  x  ALS vs PGMC
+    if(all(c("log2FC_ALS_CTRL","log2FC_ALS_PGMC") %in% colnames(tbl))){
+
+      df1 = compute_signed(tbl, "log2FC_ALS_CTRL", "ALS_CTRL",
+                           up = "ALS", down = "CTRL",
+                           alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+      df2 = compute_signed(tbl, "log2FC_ALS_PGMC", "ALS_PGMC",
+                           up = "ALS", down = "PGMC",
+                           alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+
+      merged = inner_join(df1, df2, by = c("Protein","Protein.Group")) %>%
+        classify_ALS_PGMC()
+
+      p = signed_plot(merged, "signed_ALS_CTRL", "signed_ALS_PGMC",
+                      paste0("ALS vs CTRL + ALS vs PGMC", ttl),
+                      colors, alpha = cfg$alpha, sig_type = cfg$type)
+      ggsave(paste0("plots/signed_plots/signed_ALSvsCTRL_ALSvsPGMC_", tag, ".pdf"),
+             p, width = 7, height = 6)
+
+      signed_plots[[v]][[version]]$ALS_vs_CTRL_PGMC = p
+      signed_tables[[paste0("ALS_vs_CTRL_PGMC_", tag)]] = merged
+    }
+  }
+
+  to_write = signed_tables[grepl(paste0("_", v, "_"), names(signed_tables))]
+  if(length(to_write)){
+    names(to_write) = substr(gsub(paste0("_", v), "", names(to_write)), 1, 31)
+    write_xlsx(to_write, paste0("results/signed_pvalues_", v, ".xlsx"))
+  }
+}
+
+## inline, per visit: adjusted model, both thresholds, both panels
+for(v in visits){
+  for(version in c("adjusted_pvalue", "adjusted_FDR")){
+    print(signed_plots[[v]][[version]]$ALS_PGMC_vs_CTRL)
+    print(signed_plots[[v]][[version]]$ALS_vs_CTRL_PGMC)
+  }
+}
+```
+
+## Longitudinal analysis: V0 to V1
+
+The per-visit analyses above treat V0 and V1 as two separate cross-sections. Here both visits
+are analysed together using **Mixed model on all samples**, where a random intercept per participant (limma
+   `duplicateCorrelation`), giving the group differences across both visits, the change
+   V0 to V1 within each group, and the group x visit interaction (does the change differ between groups).
+
+### Data for the longitudinal models
+
+```{r longitudinal data}
+## proteins kept at both visits, both visits in one matrix
+long_prot = Reduce(intersect, lapply(prepared, function(p) rownames(p[[long_matrix]])))
+long_mat  = do.call(cbind, lapply(visits, function(v) prepared[[v]][[long_matrix]][long_prot, , drop = FALSE]))
+
+## years between the visits: sampling dates if present, otherwise the age difference
+years_between = function(date, age){
+  t = as.numeric(date - date[1]) / 365.25
+  if(all(is.na(t[-1])) && !all(is.na(age))) t = age - age[1]
+  t
+}
+
+long_meta = meta %>%
+  arrange(ParticipantCode, Visit) %>%
+  group_by(ParticipantCode) %>%
+  mutate(n_visits            = n(),
+         GroupVisit          = as.character(Group),
+         converted           = n_distinct(Group) > 1,
+         Group               = first(Group),
+         Age_baseline        = first(Age),
+         years_from_baseline = years_between(SampleDate, Age)) %>%
+  ungroup() %>% as.data.frame()
+
+## participants without a usable interval get the median one
+med_int = median(long_meta$years_from_baseline[long_meta$Visit == "V1"], na.rm = TRUE)
+if(is.na(med_int)) med_int = 1
+miss_int = long_meta$Visit == "V1" & (is.na(long_meta$years_from_baseline) | long_meta$years_from_baseline <= 0)
+if(any(miss_int)) message(sum(miss_int), " V1 sample(s) without a valid interval, set to the median (",
+                          round(med_int, 2), " y)")
+long_meta$years_from_baseline[miss_int] = med_int
+long_meta$years_from_baseline[long_meta$Visit == "V0"] = 0
+
+rownames(long_meta) = long_meta$SampleID
+long_meta = long_meta[colnames(long_mat), ]
+long_meta$ParticipantCode = factor(long_meta$ParticipantCode)
+stopifnot(identical(rownames(long_meta), colnames(long_mat)))
+
+cat("proteins:", nrow(long_mat), " & samples:", ncol(long_mat),
+    "& participants:", nlevels(long_meta$ParticipantCode),
+    "& with both visits:", n_distinct(long_meta$ParticipantCode[long_meta$n_visits == 2]), "\n")
+
+summary(long_meta$years_from_baseline[long_meta$Visit == "V1"])
+
+## change of group between the visits (e.g. PGMC at V0, ALS at V1)
+conv = long_meta %>% filter(converted) %>% distinct(ParticipantCode, Visit, GroupVisit)
+if(nrow(conv)){
+  message(n_distinct(conv$ParticipantCode), " participant(s) change group between visits")
+  print(conv)
+}
+
+## the two visits of a participant in the same batch?
+same_batch = long_meta %>% filter(n_visits == 2) %>%
+  group_by(ParticipantCode, Group) %>% summarise(same = n_distinct(Batch) == 1, .groups = "drop")
+print(with(same_batch, table(Group, same_batch = same)))
+
+```
+
+### Within-person stability
+
+How much of each protein is a stable, person-specific level: correlation between V0 and V1
+across participants, in the controls and in all pairs.
+
+```{r longitudinal stability}
+pairs_id = unique(as.character(long_meta$ParticipantCode[long_meta$n_visits == 2]))
+id_V0 = paste0(pairs_id, "_V0"); id_V1 = paste0(pairs_id, "_V1")
+pair_group = long_meta[id_V0, "Group"]
+
+stab_cor = function(ids){
+  vapply(rownames(long_mat), function(p)
+    suppressWarnings(cor(long_mat[p, id_V0[ids]], long_mat[p, id_V1[ids]], use = "pairwise.complete.obs")),
+    numeric(1))
+}
+
+stability = tibble(Protein = rownames(long_mat),
+                   r_all  = stab_cor(seq_along(pairs_id)),
+                   r_CTRL = stab_cor(which(pair_group == "CTRL")))
+summary(stability$r_all)
+
+ggplot(stability %>% pivot_longer(-Protein, names_to = "set", values_to = "r"), aes(x = r, fill = set)) +
+  geom_histogram(bins = 50, alpha = .6, position = "identity") +
+  scale_fill_manual(values = c(r_all = "#4e66b1", r_CTRL = unname(colors_group["CTRL"]))) +
+  theme_few() + labs(x = "Pearson r, V0 vs V1 (per protein)", y = "proteins",
+                     title = "Within-person stability of the proteins between visits")
+ggsave("plots/longitudinal/stability_V0_V1.pdf", width = 11/2, height = 8/2, units = "in")
+```
+
+### Mixed model: group, visit and group x visit
+
+One model per protein on all samples of both visits, `~ 0 + Group.Visit (+ covariates)`, with the
+correlation between the two visits of a participant estimated by `duplicateCorrelation`
+(the limma equivalent of a random intercept). 
+
+```{r longitudinal mixed model}
+## topTable for every contrast, side by side
+contrast_table = function(fit_c, cm){
+  map(colnames(cm), function(cn){
+    tt = limma::topTable(fit_c, coef = cn, number = Inf, sort.by = "none")
+    tibble(Protein = rownames(tt),
+           !!paste0("log2FC_", cn) := tt$logFC,
+           !!paste0("t_", cn)      := tt$t,
+           !!paste0("pvalue_", cn) := tt$P.Value,
+           !!paste0("padj_",   cn) := tt$adj.P.Val)}) %>%
+    reduce(full_join, by = "Protein")
+}
+
+## limma on cell means (one level per cell), participant as block
+run_limma_cells = function(mat, met, cell, cont_defs, covs = character(0), annot = annotation,
+                           block = TRUE){
+
+  covs = usable_covariates(met, covs)
+  met$cell = cell
+  keep = complete.cases(met[, c("cell", covs), drop = FALSE])
+  if(any(!keep)) message("  ", sum(!keep), " sample(s) dropped for missing values")
+  met = droplevels(met[keep, , drop = FALSE]); mat = mat[, keep, drop = FALSE]
+  met$cell = factor(met$cell)
+
+  form = as.formula(paste("~ 0 + cell",
+                          if(length(covs)) paste("+", paste(covs, collapse = " + ")) else ""))
+  design = model.matrix(form, data = met)
+  colnames(design) = make.names(sub("^cell", "", colnames(design)))
+
+  ne = limma::nonEstimable(design)
+  if(!is.null(ne)) stop("design not full rank; non-estimable: ", paste(ne, collapse = ", "))
+
+  cont_defs = cont_defs[vapply(cont_defs, function(cd)
+    all(all.vars(str2lang(cd)) %in% colnames(design)), logical(1))]
+  cm = limma::makeContrasts(contrasts = unname(cont_defs), levels = design)
+  colnames(cm) = names(cont_defs)
+
+  ## block = FALSE when every participant has a single sample (one visit)
+  dc = list(consensus.correlation = NA_real_)
+  if(block){
+    dc = limma::duplicateCorrelation(mat, design, block = met$ParticipantCode)
+    message("  within-participant correlation: ", round(dc$consensus.correlation, 3))
+    fit = limma::lmFit(mat, design, block = met$ParticipantCode, correlation = dc$consensus.correlation)
+  } else fit = limma::lmFit(mat, design)
+  fit_c = limma::eBayes(limma::contrasts.fit(fit, cm), trend = TRUE, robust = TRUE)
+
+  means = map_dfc(levels(met$cell), function(g)
+    tibble(!!paste0("mean_", g) := rowMeans(mat[, met$cell == g, drop = FALSE], na.rm = TRUE))) %>%
+    mutate(Protein = rownames(mat))
+
+  res = means %>% left_join(contrast_table(fit_c, cm), by = "Protein") %>%
+    left_join(annot %>% select(Protein, Protein.Group, Protein.Names,
+                               First.Protein.Description), by = "Protein") %>%
+    relocate(Protein, Protein.Group)
+
+  list(table = res, fit = fit_c, design = design, meta = met, contrasts = colnames(cm),
+       correlation = dc$consensus.correlation, covariates = covs,
+       n_per_cell = table(met$cell))
+}
+
+contrasts_long = c(
+  ALS_CTRL         = "(ALS.V0+ALS.V1)/2-(CTRL.V0+CTRL.V1)/2",
+  PGMC_CTRL        = "(PGMC.V0+PGMC.V1)/2-(CTRL.V0+CTRL.V1)/2",
+  ALS_PGMC         = "(ALS.V0+ALS.V1)/2-(PGMC.V0+PGMC.V1)/2",
+  change_CTRL      = "CTRL.V1-CTRL.V0",
+  change_PGMC      = "PGMC.V1-PGMC.V0",
+  change_ALS       = "ALS.V1-ALS.V0",
+  ALS_CTRL_x_time  = "(ALS.V1-ALS.V0)-(CTRL.V1-CTRL.V0)",
+  PGMC_CTRL_x_time = "(PGMC.V1-PGMC.V0)-(CTRL.V1-CTRL.V0)",
+  ALS_PGMC_x_time  = "(ALS.V1-ALS.V0)-(PGMC.V1-PGMC.V0)")
+
+comparisons_long = list(
+  ALS_CTRL         = list(up = "ALS",  down = "CTRL", label = "ALS vs CTRL, both visits"),
+  PGMC_CTRL        = list(up = "PGMC", down = "CTRL", label = "PGMC vs CTRL, both visits"),
+  ALS_PGMC         = list(up = "ALS",  down = "PGMC", label = "ALS vs PGMC, both visits"),
+  change_CTRL      = list(up = "V1",   down = "V0",   label = "CTRL, V1 vs V0"),
+  change_PGMC      = list(up = "V1",   down = "V0",   label = "PGMC, V1 vs V0"),
+  change_ALS       = list(up = "V1",   down = "V0",   label = "ALS, V1 vs V0"),
+  ALS_CTRL_x_time  = list(up = "ALS",  down = "CTRL", label = "change V0-V1, ALS vs CTRL"),
+  PGMC_CTRL_x_time = list(up = "PGMC", down = "CTRL", label = "change V0-V1, PGMC vs CTRL"),
+  ALS_PGMC_x_time  = list(up = "ALS",  down = "PGMC", label = "change V0-V1, ALS vs PGMC"))
+
+colors_long = function(cn){
+  s = comparisons_long[[cn]]
+  setNames(c("#C25F3D", "lightgrey", "#3da0c2"), c(s$down, "ns", s$up))
+}
+
+group_visit = paste(long_meta$Group, long_meta$Visit, sep = ".")
+
+DE_long = list()
+message(" unadjusted")
+DE_long$unadjusted = run_limma_cells(long_mat, long_meta, group_visit, contrasts_long)
+message(" adjusted for: ", paste(covariates_long, collapse = " + "))
+DE_long$adjusted   = run_limma_cells(long_mat, long_meta, group_visit, contrasts_long,
+                                     covs = covariates_long)
+DE_long$adjusted$n_per_cell
+
+long_counts = expand.grid(model = c("unadjusted", "adjusted"),
+                          comparison = DE_long$adjusted$contrasts, stringsAsFactors = FALSE) %>%
+  rowwise() %>%
+  mutate(tbl = list(DE_long[[model]]$table),
+         n_pvalue = sum(tbl[[paste0("pvalue_", comparison)]] < alpha_pvalue, na.rm = TRUE),
+         n_fdr    = sum(tbl[[paste0("padj_",   comparison)]] < alpha_fdr,    na.rm = TRUE)) %>%
+  select(-tbl) %>% ungroup()
+long_counts
+
+for(model in names(DE_long)){
+  tbl = DE_long[[model]]$table
+  sheets = lapply(DE_long[[model]]$contrasts, function(cn)
+    tbl %>% select(Protein, Protein.Group, starts_with("mean_"), ends_with(paste0("_", cn)),
+                   Protein.Names, First.Protein.Description) %>%
+      arrange(.data[[paste0("pvalue_", cn)]]))
+  names(sheets) = DE_long[[model]]$contrasts
+  sheets$all_comparisons = tbl
+  sheets$counts = long_counts %>% filter(model == !!model)
+  write_xlsx(sheets, paste0("results/DE_longitudinal_", model, ".xlsx"))
+}
+
+DE_long$adjusted$table %>% arrange(pvalue_ALS_CTRL) %>%
+  select(Protein, starts_with("mean_"), ends_with("_ALS_CTRL")) %>% head(15)
+```
+
+```{r longitudinal volcano plots,echo=FALSE}
+volcano_long = list()
+for(version in names(de_versions)){
+  cfg = de_versions[[version]]
+  tbl = DE_long[[cfg$model]]$table
+
+  file_path = paste0("plots/longitudinal/volcano_longitudinal_", version, ".pdf")
+  message("creating: ", file_path)
+  pdf(file_path, width = 10, height = 8)
+  for(cn in grep("_x_time$", DE_long[[cfg$model]]$contrasts, value = TRUE, invert = TRUE)){
+    spec = comparisons_long[[cn]]
+    df = tbl %>%
+      select(Protein, Protein.Group, paste0("log2FC_", cn), paste0("pvalue_", cn), paste0("padj_", cn)) %>%
+      add_DE_flag(lfc = paste0("log2FC_", cn), sig = paste0(cfg$sig, "_", cn),
+                  up = spec$up, down = spec$down, alpha = cfg$alpha)
+    p = volcano_plot(df, paste0("log2FC_", cn),
+                     title = paste0(spec$label, " (", cfg$model, ", ", cfg$type, " < ", cfg$alpha, ")"),
+                     threshold = cfg$alpha, colors = colors_long(cn), sig_type = cfg$type)
+    print(p)
+    volcano_long[[version]][[cn]] = p
+  }
+  dev.off()
+}
+
+## inline: adjusted model, group differences across both visits
+for(cn in c("ALS_CTRL", "PGMC_CTRL")) print(volcano_long$adjusted_pvalue[[cn]])
+```
+
+### Signed p-value plots, both visits
+
+```{r longitudinal signed plots,echo=FALSE}
+signed_long_tables = list()
+signed_long_plots  = list()
+
+for(version in names(de_versions)){
+  cfg = de_versions[[version]]
+  use_fdr = cfg$sig == "padj"
+  tbls = list(both_visits = DE_long[[cfg$model]]$table)
+
+  for(what in names(tbls)){
+    tbl = tbls[[what]]
+    tag = paste0(what, "_", version)
+    ttl = paste0("\n(", gsub("_", " ", what), ", ", cfg$model, ", ", cfg$type, " < ", cfg$alpha, ")")
+
+    df1 = compute_signed(tbl, "log2FC_ALS_CTRL",  "ALS_CTRL",  up = "ALS",  down = "CTRL",
+                         alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+    df2 = compute_signed(tbl, "log2FC_PGMC_CTRL", "PGMC_CTRL", up = "PGMC", down = "CTRL",
+                         alpha_threshold = cfg$alpha, use_fdr = use_fdr)
+    merged = inner_join(df1, df2, by = c("Protein", "Protein.Group")) %>% classify_ALS_PGMC_CTRL()
+
+    p = signed_plot(merged, "signed_ALS_CTRL", "signed_PGMC_CTRL",
+                    paste0("ALS vs CTRL + PGMC vs CTRL", ttl),
+                    colors, alpha = cfg$alpha, sig_type = cfg$type)
+    ggsave(paste0("plots/longitudinal/signed_ALSvsCTRL_PGMCvsCTRL_", tag, ".pdf"), p, width = 7, height = 6)
+
+    signed_long_plots[[version]][[what]] = p
+    signed_long_tables[[tag]] = merged
+  }
+}
+names(signed_long_tables) = substr(names(signed_long_tables), 1, 31)
+write_xlsx(signed_long_tables, "results/signed_pvalues_longitudinal.xlsx")
+
+for(version in c("adjusted_pvalue", "adjusted_FDR")) print(signed_long_plots[[version]]$both_visits)
+```
+
+### Individual trajectories
+
+All proteins of interest (top `r n_top` of ALS vs CTRL and of PGMC vs CTRL in the adjusted mixed
+model); participants with both visits, thick line = group mean. Each panel gives the
+fold-change V1 vs V0 of that group from the mixed model (2^log2FC of `change_<group>`, so 1.10 = 10%
+higher at V1), with its p-value. The change is between the two visits, not per year. 
+
+```{r longitudinal spaghetti,echo=FALSE,fig.width=14,fig.height=9}
+## proteins of interest: top n of ALS vs CTRL and of PGMC vs CTRL, adjusted mixed model
+top_by = function(cn) DE_long$adjusted$table %>% arrange(.data[[paste0("pvalue_", cn)]]) %>%
+  head(n_top) %>% pull(Protein)
+poi = list(ALS_CTRL = top_by("ALS_CTRL"), PGMC_CTRL = top_by("PGMC_CTRL"))
+poi_all = unique(unlist(poi))
+
+## mean within-person log2 difference V1 - V0 per group, all proteins
+d_raw = long_mat[, id_V1, drop = FALSE] - long_mat[, id_V0, drop = FALSE]
+log2_diff = bind_cols(
+  tibble(Protein = rownames(long_mat)),
+  map_dfc(group_levels, function(g) tibble(
+    !!paste0("log2diff_", g) := rowMeans(d_raw[, pair_group == g, drop = FALSE], na.rm = TRUE),
+    !!paste0("n_pairs_", g)  := sum(pair_group == g)))) %>%
+  left_join(DE_long$adjusted$table %>% select(Protein, starts_with("log2FC_change_"), starts_with("pvalue_change_"),
+                                              starts_with("padj_change_")), by = "Protein") %>%
+  mutate(across(starts_with("log2FC_change_"), ~ 2^.x, .names = "{sub('log2FC_change_', 'FC_V1vsV0_', .col)}")) %>%
+  left_join(annotation %>% select(Protein, Protein.Group, First.Protein.Description), by = "Protein")
+write_xlsx(list(log2_difference = log2_diff), "results/log2_difference_V1_V0.xlsx")
+
+spaghetti_plot = function(prot, mat = long_mat, met = long_meta){
+  d = data.frame(value = mat[prot, ], Visit = met$Visit, Group = met$Group,
+                 id = met$ParticipantCode, converted = met$converted)[met$n_visits == 2, ]
+  ld = log2_diff[log2_diff$Protein == prot, ]
+  lab = tibble(Group = factor(group_levels, levels = group_levels),
+               fc = unlist(ld[paste0("FC_V1vsV0_", group_levels)]),
+               pv = unlist(ld[paste0("pvalue_change_", group_levels)])) %>%
+    mutate(label = paste0("FC (V1 vs V0) = ", round(fc, 2), " ", p_to_stars(pv), "\np = ", signif(pv, 2)))
+  ggplot(d, aes(x = Visit, y = value, colour = Group)) +
+    geom_line(aes(group = id), alpha = .25) +
+    geom_line(data = d[d$converted, ], aes(group = id), colour = "black", linewidth = .6) +
+    stat_summary(aes(group = Group), fun = mean, geom = "line", linewidth = 1.3) +
+    stat_summary(aes(group = Group), fun = mean, geom = "point", size = 2) +
+    geom_text(data = lab, aes(x = 1.5, y = Inf, label = label), inherit.aes = FALSE,
+              vjust = 1.2, size = 2.6, lineheight = .9) +
+    facet_wrap(~Group, nrow = 1) + scale_colour_manual(values = colors_group) +
+    scale_y_continuous(expand = expansion(mult = c(.05, .25))) +
+    theme_few() + theme(legend.position = "none") +
+    labs(title = prot, x = NULL, y = paste0(norm_method, " log2 intensity"))
+}
+
+print_pages(lapply(poi_all, spaghetti_plot), "plots/longitudinal/spaghetti_proteins_of_interest.pdf",
+            ncol = 3, nrow = 3)
+```
+
+### Within-person change
+
+Change = V1 - V0 per participant `r if(annualise_change) "(per year of follow-up)"`, so that
+each participant is its own reference. The changes are compared between groups with the same
+`run_limma` model adjusted for age at baseline, sex and center
+(`results/DE_change_V0_V1_*.xlsx`).
+
+```{r longitudinal change}
+delta = d_raw
+colnames(delta) = pairs_id
+
+delta_meta = long_meta[id_V0, ] %>% select(-Visit)
+delta_meta$interval = long_meta[id_V1, "years_from_baseline"]
+rownames(delta_meta) = pairs_id
+delta_meta = droplevels(delta_meta)
+
+if(annualise_change){
+  if(any(delta_meta$interval < .25))
+    warning(sum(delta_meta$interval < .25), " participant(s) with less than 3 months between visits")
+  delta = sweep(delta, 2, delta_meta$interval, "/")
+}
+
+summary(delta_meta$interval)
+table(delta_meta$Group)
+
+DE_delta = list()
+DE_delta$unadjusted = run_limma(delta, delta_meta, covs = character(0))
+DE_delta$adjusted   = run_limma(delta, delta_meta, covs = covariates_long)
+
+delta_counts = expand.grid(model = c("unadjusted", "adjusted"), comparison = names(comparisons),
+                           stringsAsFactors = FALSE) %>%
+  rowwise() %>%
+  mutate(tbl = list(DE_delta[[model]]$table),
+         n_pvalue = sum(tbl[[paste0("pvalue_", comparison)]] < alpha_pvalue, na.rm = TRUE),
+         n_fdr    = sum(tbl[[paste0("padj_",   comparison)]] < alpha_fdr,    na.rm = TRUE)) %>%
+  select(-tbl) %>% ungroup()
+delta_counts
+
+for(model in names(DE_delta)){
+  tbl = DE_delta[[model]]$table
+  sheets = lapply(names(comparisons), function(cn)
+    tbl %>% select(Protein, Protein.Group, starts_with("mean_"), ends_with(paste0("_", cn)),
+                   Protein.Names, First.Protein.Description) %>%
+      arrange(.data[[paste0("pvalue_", cn)]]))
+  names(sheets) = names(comparisons)
+  sheets$all_comparisons = tbl
+  write_xlsx(sheets, paste0("results/DE_change_V0_V1_", model, ".xlsx"))
+}
+write.csv(delta, "results/proteomics_serum_change_V0_V1.csv")
+```
+
+### Proteins of interest and clinical variables
+
+Proteins of interest: the top `r n_top` of ALS vs CTRL and the top `r n_top` of PGMC vs CTRL
+(adjusted mixed model, by p-value). They are related to the clinical variables (ALSFRS-r, disease duration, motor signs and site of onset in ALS, age), and
+compared between women and men within each group at each visit.
+
+```{r proteins of interest}
+
+## clinical variables per sample
+long_meta$ALSFRS = if(frs_col %in% colnames(long_meta))
+  suppressWarnings(as.numeric(long_meta[[frs_col]])) else NA_real_
+
+## years since symptom onset at each visit: onset date or disease duration at baseline,
+## plus the time since baseline
+onset_years = function(met){
+  base = rep(NA_real_, nrow(met))
+  if("DiseaseOnset" %in% colnames(met)){
+    on = met$DiseaseOnset
+    year_only = is.numeric(on) && all(on[!is.na(on)] > 1900 & on[!is.na(on)] < 2100)
+    on = if(year_only) as.Date(paste0(on, "-07-01")) else to_date(on)
+    base = as.numeric(met$SampleDate - on) / 365.25
+  }
+  if(all(is.na(base)) && "Disease.duration" %in% colnames(met)){
+    dd   = suppressWarnings(as.numeric(met$Disease.duration))
+    base = dd / c(days = 365.25, weeks = 52.18, months = 12, years = 1)[[disease_duration_unit]]
+  }
+  ## value at V0 + follow-up, so both visits of a patient stay on one time axis
+  tibble(id = met$ParticipantCode, Visit = met$Visit, base, t = met$years_from_baseline) %>%
+    group_by(id) %>%
+    mutate(b0 = na.omit(c(base - t, NA))[1]) %>%
+    ungroup() %>% mutate(out = b0 + t) %>% pull(out)
+}
+## kept in months, like the 'Disease duration' column of the patient table
+long_meta$disease_duration = ifelse(long_meta$Group == "ALS", 12 * onset_years(long_meta), NA_real_)
+
+## check: unusually long disease durations
+long_dur = long_meta %>%
+  filter(!is.na(disease_duration), disease_duration > max_disease_duration) %>%
+  select(ParticipantCode, Visit, Center, Age, disease_duration,
+         any_of(c("Disease.duration", "DiseaseOnset", "SampleDate"))) %>%
+  arrange(desc(disease_duration))
+print(summary(long_meta$disease_duration[long_meta$Group == "ALS"]))
+if(nrow(long_dur)){
+  message(n_distinct(long_dur$ParticipantCode), " patient(s) with disease duration > ", max_disease_duration,
+          " months, check in the patient table")
+  print(long_dur)
+}
+
+## site of onset -> bulbar / spinal / other, one value per participant
+harmonise_site = function(x){
+  y = tolower(trimws(as.character(x)))
+  out = rep(NA_character_, length(y))
+  out[!is.na(y) & y != ""] = "other"
+  out[grepl("spin|limb|arm|leg|cerv|lumb|thorac", y)] = "spinal"
+  out[grepl("bulb", y)] = "bulbar"
+  out
+}
+long_meta$SiteOnset = NA_character_
+if("SiteDiseaseOnset" %in% colnames(long_meta)){
+  print(table(raw = long_meta$SiteDiseaseOnset, site = harmonise_site(long_meta$SiteDiseaseOnset),
+              useNA = "ifany"))
+  long_meta = long_meta %>% group_by(ParticipantCode) %>%
+    mutate(SiteOnset = na.omit(c(harmonise_site(SiteDiseaseOnset), NA))[1]) %>%
+    ungroup() %>% as.data.frame()
+  rownames(long_meta) = long_meta$SampleID
+}
+
+## all visits of a group, protein ~ x + Visit + age + sex + center + (1 | participant).
+## coefficient is a log2 change per unit and 100*(2^b - 1) the % change per unit.
+
+clin_data = function(p, met, x, covs){
+  d = data.frame(value = long_mat[p, met$SampleID], x_var = met[[x]],
+                 met[, covs, drop = FALSE], id = met$ParticipantCode, Visit_plot = met$Visit)
+  droplevels(d[complete.cases(d[, c("value", "x_var", covs)]), ])
+}
+
+fit_clin = function(d, covs){
+  form = reformulate(c("x_var", covs), response = "value")
+  tryCatch(nlme::lme(form, random = ~ 1 | id, data = d, method = "REML"), error = function(e) NULL)
+}
+
+## continuous x: % change per unit (increase or decrease of x), p-value of x, prediction line
+## with the other covariates at their mean (numeric) or first level (factor), random effect excluded
+assoc_continuous = function(prots, met, x, per = "increase", covs = covariates_clin){
+  covs = usable_covariates(met[!is.na(met[[x]]), ], setdiff(covs, x))
+  res = lapply(prots, function(p){
+    d = clin_data(p, met, x, covs)
+    fit = if(nrow(d) >= 10) fit_clin(d, covs) else NULL
+    if(is.null(fit)) return(list(stats = tibble(Protein = p, n_samples = nrow(d)), pred = NULL, data = d))
+    tt = summary(fit)$tTable
+    b  = tt["x_var", "Value"]
+    pct = 100*(2^ifelse(per == "decrease", -b, b) - 1)
+
+    nd = data.frame(x_var = seq(min(d$x_var), max(d$x_var), length.out = 200))
+    for(cv in covs) nd[[cv]] = if(is.numeric(d[[cv]])) mean(d[[cv]]) else factor(levels(d[[cv]])[1], levels = levels(d[[cv]]))
+    X  = model.matrix(delete.response(terms(reformulate(c("x_var", covs)))), nd)
+    nd$predicted = drop(X %*% nlme::fixef(fit))
+    se = sqrt(rowSums((X %*% vcov(fit)) * X))
+    nd$lower = nd$predicted - 1.96*se; nd$upper = nd$predicted + 1.96*se
+
+    list(stats = tibble(Protein = p, n_samples = nrow(d), n_participants = nlevels(d$id),
+                        log2_per_unit = b, se = tt["x_var", "Std.Error"], pct_change = pct, pvalue = tt["x_var", "p-value"]),
+         pred = nd, data = d)
+  })
+  names(res) = prots
+  list(table = bind_rows(lapply(res, `[[`, "stats")) %>%
+         left_join(annotation %>% select(Protein, Protein.Group, First.Protein.Description), by = "Protein") %>%
+         mutate(top_ALS_CTRL = Protein %in% poi$ALS_CTRL, top_PGMC_CTRL = Protein %in% poi$PGMC_CTRL),
+       fits = res, x = x, per = per, covariates = covs)
+}
+
+plot_continuous = function(a, p, x_label, x_title, per_unit = "1-pt", jitter = FALSE, title = NULL){
+  f = a$fits[[p]]; s = a$table[a$table$Protein == p, ]
+  if(is.null(f$pred)) return(NULL)
+  lab = paste0(round(abs(s$pct_change), 1), "% ", ifelse(s$pct_change > 0, "increase", "decrease"),
+               " in ", p, " per ", per_unit, " ", x_label, " ", a$per, "\np = ", signif(s$pvalue, 2))
+  pos = if(jitter) position_jitter(width = .2, height = 0) else "identity"
+  ggplot(f$data, aes(x = x_var, y = value)) +
+    geom_point(aes(shape = Visit_plot), alpha = .6, size = 2, position = pos) +
+    geom_ribbon(data = f$pred, aes(x = x_var, ymin = lower, ymax = upper), inherit.aes = FALSE,
+                fill = "grey70", alpha = .4) +
+    geom_line(data = f$pred, aes(x = x_var, y = predicted), inherit.aes = FALSE,
+              colour = "black", linewidth = 1.1, linetype = "dashed") +
+    annotate("text", x = -Inf, y = Inf, label = lab, hjust = -.05, vjust = 1.2, size = 3, fontface = "italic") +
+    scale_y_continuous(expand = expansion(mult = c(.05, .25))) +
+    labs(x = x_title, y = paste0("serum ", p, " (", norm_method, " log2)"), shape = "Visit",
+         title = if(is.null(title)) p else title) +
+    theme_minimal() + theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+}
+
+## all proteins of interest for one variable: table, pdf with every protein, inline the ones with p < 0.05
+run_continuous = function(met, x, tag, x_label, x_title, per = "increase", per_unit = "1-pt",
+                          jitter = FALSE, who = "ALS"){
+  met = droplevels(met[!is.na(met[[x]]), ])
+  if(nrow(met) < 10 || length(unique(met[[x]])) < 3){ message("  too few samples, skipped"); return(NULL) }
+
+  a = assoc_continuous(poi_all, met, x, per = per)
+  ## the effect in words, per unit of the clinical variable, as in the figures
+  a$table = a$table %>%
+    mutate(unit = paste("per", per_unit, x_label, per),
+           effect = ifelse(is.na(pct_change), NA_character_,
+                           paste0(round(abs(pct_change), 1), "% ", ifelse(pct_change > 0, "increase", "decrease"),
+                                  " in ", Protein, " ", unit))) %>%
+    relocate(Protein, effect, pvalue)
+  message("  adjusted for: ", paste(a$covariates, collapse = " + "))
+  write_xlsx(list(a$table), paste0("results/clinical_", tag, ".xlsx"))
+  print(a$table %>% filter(pvalue < alpha_pvalue) %>% arrange(pvalue) %>%
+          select(Protein, n_samples, n_participants, pct_change, pvalue))
+
+  pl = lapply(poi_all, function(p) plot_continuous(a, p, x_label, x_title, per_unit, jitter,
+                                                    title = paste0(p, " - ", x_title, " (", who, ", all visits)")))
+  names(pl) = poi_all; pl = pl[!vapply(pl, is.null, logical(1))]
+  pdf(paste0("plots/longitudinal/clinical_", tag, ".pdf"), width = 5, height = 5.5)
+  for(g in pl) print(g)
+  invisible(dev.off())
+  sig = intersect(names(pl), a$table$Protein[!is.na(a$table$pvalue) & a$table$pvalue < alpha_pvalue])
+  if(length(sig)) print(ggarrange(plotlist = pl[sig[1:min(9, length(sig))]], ncol = 3, nrow = 3, common.legend = TRUE))
+  a
+}
+
+## overview of all variables: signed -log10 p (sign = direction of the association), stars = p
+clin_overview = function(assoc_list){
+  d = bind_rows(lapply(names(assoc_list), function(n) assoc_list[[n]]$table %>% mutate(variable = n))) %>%
+    filter(!is.na(pvalue)) %>%
+    mutate(signed = sign(log2_per_unit) * -log10(pvalue), star = p_to_stars(pvalue),
+           variable = factor(variable, levels = names(assoc_list)))
+  ord = d %>% group_by(Protein) %>% summarise(o = mean(signed)) %>% arrange(o) %>% pull(Protein)
+  lim = max(abs(d$signed), -log10(.001))
+  ggplot(d %>% mutate(Protein = factor(Protein, levels = ord)), aes(x = variable, y = Protein, fill = signed)) +
+    geom_tile(colour = "white") + geom_text(aes(label = star), size = 3, vjust = .75) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-lim, lim),
+                         name = "signed\n-log10 p") +
+    theme_few() + theme(axis.text.y = element_text(size = 6), axis.text.x = element_text(angle = 30, hjust = 1)) +
+    labs(x = NULL, y = NULL, title = "Proteins of interest vs clinical variables (all visits, mixed model)",
+         subtitle = "colour: sign of the slope x -log10 p   * p < 0.05  ** p < 0.01  *** p < 0.001")
+}
+
+
+## clinical scores per sample
+for(cl in c("TotalMotorSigns", "UpperMotonScore", "LowerMotonScore", "EcasTotScore"))
+  if(cl %in% colnames(long_meta)) long_meta[[cl]] = suppressWarnings(as.numeric(long_meta[[cl]]))
+```
+
+#### Continuous clinical variables
+
+For each protein of interest, all samples of both visits,
+`protein ~ variable + Visit + Age + Sex + Center + (1 | participant)` (`nlme::lme`). The effect is
+the % change of the protein per unit of the clinical variable: per 1-point ALSFRS-r decrease,
+per 1-month disease duration, per 1-point motor score, per 1-year of age. In the figures the dashed line is the model prediction with
+the other covariates held at their mean / reference level, the band its 95% CI.
+
+```{r clinical continuous,echo=FALSE,fig.width=12,fig.height=12}
+als_meta  = droplevels(long_meta[long_meta$Group == "ALS", ])
+ctrl_meta = droplevels(long_meta[long_meta$Group == "CTRL", ])
+pgmc_meta = droplevels(long_meta[long_meta$Group == "PGMC", ])
+
+clin_assoc = list()
+clin_assoc[["ALSFRS-r"]] = run_continuous(als_meta, "ALSFRS", "ALSFRS", "ALSFRS-R", "ALSFRS-R total score",
+                                          per = "decrease")
+dur_meta = if(drop_long_duration) droplevels(als_meta[!als_meta$ParticipantCode %in% long_dur$ParticipantCode, ]) else als_meta
+clin_assoc[["disease duration"]] = run_continuous(dur_meta, "disease_duration", "disease_duration",
+                                                  "disease duration", "Disease duration (months)", per_unit = "1-month")
+if("TotalMotorSigns" %in% colnames(long_meta))
+  clin_assoc[["motor signs"]] = run_continuous(als_meta, "TotalMotorSigns", "motor_signs", "motor score",
+                                               "Total motor signs score", jitter = TRUE)
+if("UpperMotonScore" %in% colnames(long_meta))
+  clin_assoc[["UMN signs"]] = run_continuous(als_meta, "UpperMotonScore", "motor_signs_UMN", "UMN score",
+                                             "Upper motor neuron signs score", jitter = TRUE)
+if("LowerMotonScore" %in% colnames(long_meta))
+  clin_assoc[["LMN signs"]] = run_continuous(als_meta, "LowerMotonScore", "motor_signs_LMN", "LMN score",
+                                             "Lower motor neuron signs score", jitter = TRUE)
+clin_assoc[["age (ALS)"]]  = run_continuous(als_meta, "Age", "age_ALS", "age", "Age (years)", per_unit = "1-yr")
+clin_assoc[["age (PGMC)"]] = run_continuous(pgmc_meta, "Age", "age_PGMC", "age", "Age (years)", per_unit = "1-yr",
+                                            who = "PGMC")
+clin_assoc[["age (CTRL)"]] = run_continuous(ctrl_meta, "Age", "age_CTRL", "age", "Age (years)", per_unit = "1-yr",
+                                            who = "CTRL")
+clin_assoc[["age (all)"]]  = run_continuous(long_meta, "Age", "age_all", "age", "Age (years)", per_unit = "1-yr",
+                                            who = "all participants")
+clin_assoc = clin_assoc[!vapply(clin_assoc, is.null, logical(1))]
+
+write_xlsx(lapply(setNames(clin_assoc, substr(make.names(names(clin_assoc)), 1, 31)), `[[`, "table"),
+           "results/clinical_associations_proteins_of_interest.xlsx")
+```
+
+```{r clinical overview,echo=FALSE,fig.width=8,fig.height=11}
+if(length(clin_assoc)){
+  ov = clin_overview(clin_assoc)
+  print(ov)
+  ggsave("plots/longitudinal/clinical_overview.pdf", ov, width = 8, height = 2 + .14*length(poi_all),
+         units = "in", limitsize = FALSE)
+}
+```
+
+#### Sex
+
+Female vs male within each clinical group, separately at V0 and at V1.
+
+```{r proteins of interest sex,echo=FALSE,fig.width=14,fig.height=9}
+poi_tag = function(tbl) tbl %>% filter(Protein %in% poi_all) %>%
+  mutate(top_ALS_CTRL = Protein %in% poi$ALS_CTRL, top_PGMC_CTRL = Protein %in% poi$PGMC_CTRL) %>%
+  relocate(Protein, top_ALS_CTRL, top_PGMC_CTRL)
+
+contrasts_sex = setNames(paste0(group_levels, ".F-", group_levels, ".M"), paste0(group_levels, "_FvsM"))
+
+DE_sex = list()
+for(v in visits){
+  met = prepared[[v]]$meta
+  sex_cell = ifelse(is.na(met$Sex), NA, paste(met$Group, met$Sex, sep = "."))
+  message(v)
+  DE_sex[[v]] = run_limma_cells(prepared[[v]]$imputed, met, sex_cell, contrasts_sex,
+                                covs = setdiff(covariates_adjust, "Sex"), block = FALSE)
+  print(DE_sex[[v]]$n_per_cell)
+}
+write_xlsx(c(setNames(lapply(DE_sex, function(x) poi_tag(x$table)), paste0(visits, "_proteins_of_interest")),
+             setNames(lapply(DE_sex, `[[`, "table"), paste0(visits, "_all_proteins"))),
+           "results/sex_F_vs_M_per_visit.xlsx")
+
+for(v in visits){
+  print(sapply(paste0("pvalue_", names(contrasts_sex)), function(cn)
+    sum(poi_tag(DE_sex[[v]]$table)[[cn]] < alpha_pvalue, na.rm = TRUE)))
+}
+
+strata_plot = function(d, x, fill, palette, title, subtitle, ylab){
+  d = d[!is.na(d[[x]]) & !is.na(d[[fill]]), ]
+  ggplot(d, aes(x = .data[[x]], y = value, fill = .data[[fill]])) +
+    geom_boxplot(outlier.shape = NA, position = position_dodge(.8), width = .7, alpha = .8) +
+    geom_point(position = position_jitterdodge(jitter.width = .15, dodge.width = .8), size = .7, alpha = .6) +
+    scale_fill_manual(values = palette, name = NULL) + theme_few() +
+    labs(title = title, subtitle = subtitle, x = NULL, y = ylab) +
+    theme(plot.subtitle = element_text(size = 7), legend.position = "bottom")
+}
+
+for(v in visits){
+  met = prepared[[v]]$meta; tbl = DE_sex[[v]]$table
+  print_pages(lapply(poi_all, function(p){
+    s = tbl[tbl$Protein == p, ]
+    d = data.frame(value = prepared[[v]]$imputed[p, rownames(met)], Group = met$Group, Sex = met$Sex)
+    strata_plot(d, "Group", "Sex", colors_sex, paste0(p, " - ", v),
+                paste0("F vs M  ", paste(sprintf("%s: p = %.2g", group_levels,
+                                                 unlist(s[paste0("pvalue_", group_levels, "_FvsM")])),
+                                         collapse = "   ")),
+                paste0(norm_method, " log2 intensity"))
+  }), paste0("plots/longitudinal/proteins_of_interest_sex_", v, ".pdf"))
+}
+```
+
+#### Site of onset (ALS only)
+
+ALS patients, both visits,
+`protein ~ site + Visit + Age + Sex + Center + (1 | participant)`, spinal vs bulbar; patients with
+another or unknown site are left out. 
+
+```{r proteins of interest site,echo=FALSE,fig.width=12,fig.height=12}
+met_site = droplevels(long_meta[long_meta$Group == "ALS" & long_meta$SiteOnset %in% c("spinal", "bulbar"), ])
+met_site$SiteOnset = factor(met_site$SiteOnset, levels = c("spinal", "bulbar"))
+print(table(met_site$SiteOnset, met_site$Visit))
+
+site_assoc = NULL
+if(length(unique(met_site$SiteOnset)) == 2 && min(table(met_site$SiteOnset)) >= 3){
+  covs_site = usable_covariates(met_site, covariates_clin)
+  site_fits = lapply(setNames(poi_all, poi_all), function(p){
+    d = clin_data(p, met_site, "SiteOnset", covs_site)
+    fit = fit_clin(d, covs_site)
+    tt = if(is.null(fit)) NULL else summary(fit)$tTable
+    list(data = d, stats = tibble(Protein = p, n_samples = nrow(d), n_participants = nlevels(d$id),
+                                  log2FC_bulbar_spinal = if(is.null(tt)) NA else tt["x_varbulbar", "Value"],
+                                  pvalue = if(is.null(tt)) NA else tt["x_varbulbar", "p-value"]))
+  })
+  site_assoc = bind_rows(lapply(site_fits, `[[`, "stats")) %>%
+    mutate(pct_change_bulbar_vs_spinal = 100*(2^log2FC_bulbar_spinal - 1)) %>%
+    left_join(annotation %>% select(Protein, Protein.Group, First.Protein.Description), by = "Protein") %>%
+    mutate(top_ALS_CTRL = Protein %in% poi$ALS_CTRL, top_PGMC_CTRL = Protein %in% poi$PGMC_CTRL)
+  write_xlsx(list(site_of_onset = site_assoc), "results/clinical_site_of_onset_ALS.xlsx")
+  print(site_assoc %>% filter(pvalue < alpha_pvalue) %>% arrange(pvalue) %>%
+          select(Protein, n_samples, log2FC_bulbar_spinal, pvalue))
+
+  site_plot = function(p){
+    d = site_fits[[p]]$data; pv = site_assoc$pvalue[site_assoc$Protein == p]
+    y_max = max(d$value); y_rng = diff(range(d$value))
+    ggplot(d, aes(x = x_var, y = value, fill = x_var)) +
+      geom_boxplot(outlier.shape = NA, alpha = .7, width = .5, show.legend = FALSE) +
+      geom_jitter(aes(shape = Visit_plot), width = .15, alpha = .5, size = 1.8) +
+      annotate("segment", x = 1, xend = 2, y = y_max + .08*y_rng, yend = y_max + .08*y_rng) +
+      annotate("segment", x = c(1, 2), xend = c(1, 2), y = y_max + .04*y_rng, yend = y_max + .08*y_rng) +
+      annotate("text", x = 1.5, y = y_max + .14*y_rng, label = paste0("p = ", signif(pv, 2)),
+               size = 4, fontface = "italic") +
+      scale_fill_manual(values = c(spinal = "lightgrey", bulbar = "#3e3e3e")) +
+      guides(fill = "none") +
+      labs(x = "Site of disease onset", y = paste0("serum ", p, " (", norm_method, " log2)"), shape = "Visit",
+           title = paste0(p, " by site of onset (ALS, all visits)")) +
+      theme_minimal() + theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+  }
+  pdf("plots/longitudinal/clinical_site_of_onset_ALS.pdf", width = 5, height = 5)
+  for(p in poi_all) print(site_plot(p))
+  invisible(dev.off())
+  sig = site_assoc$Protein[!is.na(site_assoc$pvalue) & site_assoc$pvalue < alpha_pvalue]
+  if(length(sig)) print(ggarrange(plotlist = lapply(head(sig, 9), site_plot), ncol = 3, nrow = 3, common.legend = TRUE))
+} else message("site of onset not available for enough ALS patients, skipped")
+```
+
+## Comparison with other cohorts
+
+Proteins significant in the adjusted analyses (Age + Sex + Center) of this cohort for V0, V1 independently and the
+longitudinal mixed model (both visits) are compared with:
+
+* **NULISA_premodiALS_serum_V0** -- NULISA panel, serum, V0 of premodiALS, adjusted for age, centr and sex;
+* **Benatar_plasma_longitudinal** -- Olink, plasma, ALS vs controls only (Supplementary Table S1 of
+  doi:10.1038/s41591-026-04528-x). Only the differentially expressed proteins (FDR < 0.05) are
+  published, so a protein not in the table is "not significant / not listed".
+
+NULISA targets are matched to this cohort through their UniProt ID (the
+first protein of each protein group here), and otherwise through the gene name, as Benatar
+The full lists of results are in
+`results/cohort_comparison_<version>.xlsx`.
+
+```{r cohort comparison data,echo=FALSE}
+## UniProt (first accession, no isoform) -> gene of this cohort
+acc_gene = annotation %>%
+  transmute(acc = sub("-.*", "", Protein.Group), gene_here = toupper(Genes)) %>%
+  distinct(acc, .keep_all = TRUE)
+
+nulisa_gene = function(t, uniprot){
+  g = toupper(trimws(t))
+  g[grepl("^PTAU", g)]  = "MAPT"
+  g[grepl("^A.+(38|40|42)$", g, useBytes = TRUE) &
+    !grepl("^[A-Z0-9-]+$", g, useBytes = TRUE)] = "APP"   # A-beta 38/40/42
+  g[g == "APOE4"]       = "APOE"
+  g[grepl("SNCA", g)]   = "SNCA"
+  g[grepl("TDP43", g)]  = "TARDBP"
+  here = acc_gene$gene_here[match(sub("-.*", "", uniprot), acc_gene$acc)]
+  ifelse(is.na(here), g, here)
+}
+
+## one row per target and comparison: gene, comparison, log2FC (NA when not given), p, padj
+read_nulisa = function(f){
+  x = read_excel(f)
+  cols = c(ALS_CTRL = "ALS_CTR", PGMC_CTRL = "PGMC_CTR", ALS_PGMC = "ALS_PGMC")
+  uni  = if("UniProtID" %in% colnames(x)) x$UniProtID else NA_character_
+  bind_rows(lapply(names(cols), function(cn)
+    tibble(target = x$Target, gene = nulisa_gene(x$Target, uni), comparison = cn,
+           log2FC = if(paste0("log2FC_", cols[[cn]]) %in% colnames(x)) as.numeric(x[[paste0("log2FC_", cols[[cn]])]]) else NA_real_,
+           pvalue = as.numeric(x[[paste0("pvalue_", cols[[cn]])]]),
+           padj   = as.numeric(x[[paste0("padj_",   cols[[cn]])]]))))
+}
+
+read_benatar = function(f){
+  read_excel(f, sheet = 1, skip = 2) %>%
+    filter(!is.na(suppressWarnings(as.numeric(Index)))) %>%
+    transmute(target = Protein, gene = toupper(trimws(Protein)), comparison = "ALS_CTRL",
+              log2FC = as.numeric(Estimate), pvalue = as.numeric(Pr_t), padj = as.numeric(padj))
+}
+
+own_results = function(tbl){
+  bind_rows(lapply(names(comparisons), function(cn)
+    tbl %>% transmute(target = Protein, comparison = cn,
+                      log2FC = .data[[paste0("log2FC_", cn)]],
+                      pvalue = .data[[paste0("pvalue_", cn)]],
+                      padj   = .data[[paste0("padj_",   cn)]]))) %>%
+    left_join(annotation %>% select(Protein, Genes), by = c("target" = "Protein")) %>%
+    mutate(gene = toupper(Genes)) %>% select(-Genes)
+}
+
+datasets = c("NULISA_premodiALS_serum_V0", "premodiALS_KUBAN_serum_V0", "premodiALS_KUBAN_serum_V1",
+             "premodiALS_KUBAN_serum_longitudinal", "Benatar_plasma_longitudinal")
+kuban = datasets[grepl("KUBAN", datasets)]
+
+ext = list()
+if(file.exists(file_nulisa))  ext$NULISA_premodiALS_serum_V0  = read_nulisa(file_nulisa) else
+  message("NULISA results not found at ", file_nulisa)
+if(file.exists(file_benatar)) ext$Benatar_plasma_longitudinal = read_benatar(file_benatar) else
+  message("Benatar results not found at ", file_benatar)
+
+res_all = bind_rows(
+  c(ext,
+    list(premodiALS_KUBAN_serum_V0           = own_results(DE_results$V0$adjusted$table),
+         premodiALS_KUBAN_serum_V1           = own_results(DE_results$V1$adjusted$table),
+         premodiALS_KUBAN_serum_longitudinal = own_results(DE_long$adjusted$table))),
+  .id = "dataset") %>%
+  filter(!is.na(gene), !is.na(pvalue))
+
+## per version: significant or not, then one row per gene (lowest p-value)
+compare_versions = c(FDR = "padj", pvalue = "pvalue")
+
+gene_level = function(sig_col){
+  res_all %>%
+    mutate(sig = .data[[sig_col]] < compare_alpha |
+             (dataset == "Benatar_plasma_longitudinal")) %>%   # published list = significant ones
+    group_by(dataset, comparison, gene) %>%
+    mutate(targets = paste(unique(target), collapse = "; ")) %>%
+    slice_min(pvalue, n = 1, with_ties = FALSE) %>% ungroup() %>%
+    mutate(status = case_when(!sig ~ "not significant",
+                              is.na(log2FC) ~ "significant (no direction)",
+                              log2FC > 0 ~ "up", TRUE ~ "down"))
+}
+res_gene = lapply(compare_versions, gene_level)
+
+## genes measured per dataset; for Benatar only the published (significant) ones are known
+measured = lapply(split(res_gene$FDR$gene, res_gene$FDR$dataset), unique)
+## how much the platforms overlap at all. MS on undepleted serum sees mostly abundant proteins,
+## NULISA and Olink target low-abundance ones, so few shared proteins are expected
+here_g   = measured$premodiALS_KUBAN_serum_longitudinal
+nulisa_g = measured$NULISA_premodiALS_serum_V0
+benat_g  = measured$Benatar_plasma_longitudinal
+platform_overlap = tibble(
+  set = c("measured here (KUBAN)", "NULISA targets", "Benatar DE proteins (published)",
+          "here & NULISA", "here & Benatar DE", "NULISA & Benatar DE"),
+  n_genes = c(length(here_g), length(nulisa_g), length(benat_g),
+              length(intersect(here_g, nulisa_g)), length(intersect(here_g, benat_g)),
+              length(intersect(nulisa_g, benat_g))))
+platform_overlap
+cat("measured here and in NULISA:", paste(sort(intersect(here_g, nulisa_g)), collapse = ", "), "\n")
+cat("Benatar DE proteins measured here:", paste(sort(intersect(here_g, benat_g)), collapse = ", "), "\n")
+
+## protein groups here without a gene name cannot be matched to the other cohorts
+no_gene = annotation %>% filter(Protein %in% long_prot, Genes == Protein.Group)
+cat(nrow(no_gene), "protein group(s) here without a gene name (matched only through UniProt for NULISA)\n")
+write_xlsx(list(platform_overlap = platform_overlap,
+                here_and_NULISA  = tibble(gene = sort(intersect(here_g, nulisa_g))),
+                here_and_Benatar = tibble(gene = sort(intersect(here_g, benat_g)))),
+           "results/cohort_comparison_platform_overlap.xlsx")
+
+for(ver in names(res_gene)){
+  cat("\n", ver, "<", compare_alpha, " significant genes:\n")
+  print(res_gene[[ver]] %>% filter(sig) %>% count(comparison, dataset) %>%
+          pivot_wider(names_from = dataset, values_from = n, values_fill = 0))
+}
+```
+
+```{r cohort comparison heatmap,echo=FALSE,fig.width=9,fig.height=12}
+status_cols = c("up" = "#B2182B", "down" = "#2166AC", "significant (no direction)" = "#E6A100",
+                "not significant" = "grey88", "not significant / not listed" = "grey95",
+                "not measured" = "white")
+sig_status = c("up", "down", "significant (no direction)")
+
+## grid gene x dataset for one comparison; rows: significant somewhere and either measured here
+## (any KUBAN analysis) or significant in >= 2 datasets
+compare_grid = function(rg, cn){
+  r  = rg %>% filter(comparison == cn)
+  ds = intersect(datasets, unique(r$dataset))
+  g = expand.grid(gene = unique(r$gene[r$sig]), dataset = ds, stringsAsFactors = FALSE) %>%
+    left_join(r %>% select(dataset, gene, status, log2FC, pvalue, padj, targets), by = c("dataset", "gene")) %>%
+    mutate(status = case_when(!is.na(status) ~ status,
+                              grepl("Benatar", dataset) ~ "not significant / not listed",
+                              TRUE ~ "not measured"))
+  keep = g %>% group_by(gene) %>%
+    summarise(n_meas   = sum(status != "not measured"),
+              n_sig    = sum(status %in% sig_status),
+              n_kuban  = sum(dataset %in% kuban & status %in% sig_status),
+              in_kuban = any(dataset %in% kuban & status != "not measured")) %>%
+    filter(n_meas >= 2, in_kuban | n_sig >= 2) %>% arrange(n_sig, n_kuban)
+  g %>% filter(gene %in% keep$gene) %>%
+    mutate(gene = factor(gene, levels = keep$gene), dataset = factor(dataset, levels = ds))
+}
+
+compare_heatmap = function(g, cn, ver){
+  ggplot(g, aes(x = dataset, y = gene, fill = status)) +
+    geom_tile(colour = "grey70", linewidth = .2) +
+    scale_fill_manual(values = status_cols, drop = FALSE, name = NULL) +
+    scale_x_discrete(labels = function(x) gsub("_", "\n", x)) +
+    theme_few() +
+    theme(axis.text.x = element_text(size = 7), axis.text.y = element_text(size = 6),
+          legend.position = "bottom") +
+    guides(fill = guide_legend(nrow = 2)) +
+    labs(x = NULL, y = NULL,
+         title = paste0(comparisons[[cn]]$label, " (", ifelse(ver == "FDR", "FDR", "p"), " < ", compare_alpha, ")"))
+}
+
+for(ver in names(res_gene)){
+  for(cn in names(comparisons)){
+    g = compare_grid(res_gene[[ver]], cn)
+    if(!nrow(g)){ message(ver, " ", cn, ": no protein significant and measured in two datasets"); next }
+    h = compare_heatmap(g, cn, ver)
+    print(h)
+    ggsave(paste0("plots/cohort_comparison_heatmap_", cn, "_", ver, ".pdf"), h, width = 8,
+           height = 3 + .13*nlevels(g$gene), units = "in", limitsize = FALSE)
+  }
+
+  ## wide table per comparison: status, log2FC and p-values per dataset
+  rg = res_gene[[ver]]
+  wide = lapply(setNames(names(comparisons), names(comparisons)), function(cn)
+    rg %>% filter(comparison == cn, gene %in% rg$gene[rg$sig & rg$comparison == cn]) %>%
+      select(gene, dataset, status, log2FC, pvalue, padj, targets) %>%
+      pivot_wider(names_from = dataset, values_from = c(status, log2FC, pvalue, padj, targets),
+                  names_vary = "slowest"))
+  write_xlsx(c(wide, list(all_results_long = rg)), paste0("results/cohort_comparison_", ver, ".xlsx"))
+}
+```
+
+Venn diagrams of the significant proteins, per version: first the three analyses of this cohort,
+then this cohort (significant in V0, V1 or longitudinal) against NULISA and, for ALS vs CTRL,
+Benatar. The cross-cohort overlap is bounded by the proteins measured on both platforms.
+
+```{r cohort comparison venn,echo=FALSE,fig.width=12,fig.height=5}
+## 2- or 3-set Venn, drawn by hand (counts per region)
+venn_plot = function(sets, title, caption = NULL){
+  n = length(sets); stopifnot(n %in% 2:3)
+  centers = if(n == 3) data.frame(x = c(-.6, .6, 0), y = c(.35, .35, -.65)) else data.frame(x = c(-.6, .6), y = c(0, 0))
+  circ = bind_rows(lapply(seq_len(n), function(i){
+    a = seq(0, 2*pi, length.out = 200)
+    data.frame(set = names(sets)[i], x = centers$x[i] + 1.1*cos(a), y = centers$y[i] + 1.1*sin(a))
+  }))
+  all_g = unique(unlist(sets))
+  memb  = sapply(sets, function(s) all_g %in% s); if(!is.matrix(memb)) memb = matrix(memb, ncol = n)
+  key   = apply(memb, 1, function(m) paste(as.integer(m), collapse = ""))
+  pos = if(n == 3)
+    data.frame(key = c("100", "010", "001", "110", "101", "011", "111"),
+               x = c(-1.15, 1.15, 0, 0, -.62, .62, 0), y = c(.7, .7, -1.35, .78, -.38, -.38, .05)) else
+    data.frame(key = c("10", "01", "11"), x = c(-1.1, 1.1, 0), y = c(0, 0, 0))
+  pos$n = vapply(pos$key, function(k) sum(key == k), integer(1))
+  lab = data.frame(set = paste0(names(sets), " (", lengths(sets), ")"),
+                   x = centers$x * 1.35, y = centers$y + ifelse(centers$y >= 0, 1.35, -1.25))
+  ggplot() +
+    geom_polygon(data = circ, aes(x, y, group = set, fill = set), alpha = .25, colour = "grey40") +
+    geom_text(data = pos, aes(x, y, label = n), size = 4.5) +
+    geom_text(data = lab, aes(x, y, label = gsub("_", " ", set)), size = 3, fontface = "bold") +
+    scale_fill_manual(values = c("#4e66b1", "#C25F3D", "#B2936F")[seq_len(n)], guide = "none") +
+    coord_equal(xlim = c(-2.6, 2.6), ylim = c(-2.1, 2)) + theme_void() +
+    labs(title = title, caption = caption) + theme(plot.title = element_text(hjust = .5, face = "bold", size = 11))
+}
+
+overlaps = list()
+for(ver in names(res_gene)){
+  rg = res_gene[[ver]]
+  sig_set = function(ds, cn) unique(rg$gene[rg$dataset == ds & rg$comparison == cn & rg$sig])
+  thr = paste0(ifelse(ver == "FDR", "FDR", "p"), " < ", compare_alpha)
+
+  for(cn in names(comparisons)){
+    own = setNames(lapply(kuban, sig_set, cn = cn), sub("premodiALS_KUBAN_serum_", "KUBAN ", kuban))
+    v1 = venn_plot(own, paste0(comparisons[[cn]]$label, ": this cohort (", thr, ")"))
+
+    cross = list(`KUBAN (any)` = unique(unlist(own)))
+    others = intersect(c("NULISA_premodiALS_serum_V0", "Benatar_plasma_longitudinal"),
+                       unique(rg$dataset[rg$comparison == cn]))
+    for(o in others) cross[[sub("_premodiALS_serum_V0|_plasma_longitudinal", "", o)]] = sig_set(o, cn)
+    cap = if("NULISA_premodiALS_serum_V0" %in% others)
+      paste0("measured in both KUBAN and NULISA: ",
+             length(intersect(measured$premodiALS_KUBAN_serum_longitudinal, measured$NULISA_premodiALS_serum_V0)), " genes") else NULL
+    v2 = if(length(cross) >= 2) venn_plot(cross, paste0(comparisons[[cn]]$label, ": across cohorts (", thr, ")"), cap) else NULL
+
+    fig = if(is.null(v2)) v1 else ggarrange(v1, v2, ncol = 2)
+    print(fig)
+    ggsave(paste0("plots/cohort_comparison_venn_", cn, "_", ver, ".pdf"), fig, width = 12, height = 5, units = "in")
+  }
+
+  ## the genes in each overlap, to read the Venn diagrams
+  overlaps[[ver]] = rg %>% filter(sig) %>%
+    group_by(comparison, gene) %>%
+    summarise(datasets = paste(sort(unique(dataset)), collapse = " + "),
+              direction = paste(sort(unique(status)), collapse = " / "),
+              n_datasets = n_distinct(dataset), .groups = "drop") %>%
+    arrange(comparison, desc(n_datasets), gene)
+}
+write_xlsx(overlaps, "results/cohort_comparison_overlaps.xlsx")
+lapply(overlaps, function(x) x %>% filter(n_datasets > 1))
+```
+
+### Direction of change across cohorts (log2FC)
+
+Without looking at significance: for the proteins measured in both cohorts, the ALS vs CTRL log2FC
+here (V0, V1, longitudinal) against the one of Benatar and of NULISA. The scales differ between
+platforms, so the agreement is read from the sign and the rank: % of proteins changing in the same
+direction and Spearman correlation. For Benatar only the published (significant) proteins have a
+log2FC. 
+
+```{r cohort comparison log2FC,echo=FALSE,fig.width=15,fig.height=5.5}
+fc_gene = res_gene$pvalue %>% select(dataset, comparison, gene, log2FC)
+
+fc_pair = function(ds_here, ds_ext, cn){
+  inner_join(fc_gene %>% filter(dataset == ds_here, comparison == cn) %>% select(gene, fc_here = log2FC),
+             fc_gene %>% filter(dataset == ds_ext,  comparison == cn) %>% select(gene, fc_ext  = log2FC),
+             by = "gene") %>%
+    filter(!is.na(fc_here), !is.na(fc_ext)) %>%
+    mutate(agreement   = (fc_here / sd(fc_here)) * (fc_ext / sd(fc_ext)),   # > 0 same direction
+           concordance = case_when(fc_here > 0 & fc_ext > 0 ~ "up in both",
+                                   fc_here < 0 & fc_ext < 0 ~ "down in both",
+                                   TRUE ~ "opposite direction"))
+}
+
+fc_plot = function(d, xlab, ylab, title){
+  if(nrow(d) < 3) return(ggplot() + theme_void() + labs(title = title, subtitle = "fewer than 3 shared proteins"))
+  lab = if(nrow(d) <= 2*n_fc_label) d else
+    bind_rows(d %>% filter(agreement > 0) %>% slice_max(agreement, n = n_fc_label),
+              d %>% filter(agreement < 0) %>% slice_min(agreement, n = n_fc_label))
+  ct = suppressWarnings(cor.test(d$fc_here, d$fc_ext, method = "spearman", exact = FALSE))
+  ggplot(d, aes(x = fc_here, y = fc_ext, colour = concordance)) +
+    geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = 0, colour = "grey60") +
+    geom_point(size = 2, alpha = .8) +
+    geom_text_repel(data = lab, aes(label = gene), size = 3, max.overlaps = 50, show.legend = FALSE) +
+    scale_colour_manual(values = c("up in both" = "#B2182B", "down in both" = "#2166AC",
+                                   "opposite direction" = "grey55"), name = NULL) +
+    theme_few() + theme(legend.position = "bottom", plot.subtitle = element_text(size = 9)) +
+    labs(x = xlab, y = ylab, title = title,
+         subtitle = sprintf("%d shared proteins | same direction: %.0f%% | Spearman rho = %.2f, p = %.2g",
+                            nrow(d), 100*mean(d$concordance != "opposite direction"),
+                            unname(ct$estimate), ct$p.value))
+}
+
+externals = c(Benatar = "Benatar_plasma_longitudinal", NULISA = "NULISA_premodiALS_serum_V0")
+fc_tables = list()
+for(ex in names(externals)){
+  for(cn in fc_comparisons){
+    if(!any(fc_gene$dataset == externals[[ex]] & fc_gene$comparison == cn)) next
+    pl = lapply(kuban, function(k){
+      d = fc_pair(k, externals[[ex]], cn)
+      fc_tables[[substr(paste0(ex, "_", cn, "_", sub("premodiALS_KUBAN_serum_", "", k)), 1, 31)]] <<- d
+      fc_plot(d, xlab = paste0("log2FC ", sub("premodiALS_", "", k)),
+              ylab = paste0("log2FC ", ex),
+              title = paste0(comparisons[[cn]]$label, ": ", sub("premodiALS_KUBAN_serum_", "KUBAN ", k), " vs ", ex))
+    })
+    fig = ggarrange(plotlist = pl, ncol = 3, common.legend = TRUE, legend = "bottom")
+    print(fig)
+    ggsave(paste0("plots/cohort_comparison_log2FC_", cn, "_KUBAN_vs_", ex, ".pdf"), fig,
+           width = 15, height = 5.5, units = "in")
+  }
+}
+write_xlsx(fc_tables, "results/cohort_comparison_log2FC.xlsx")
+
+## summary: agreement of direction per pair
+bind_rows(lapply(names(fc_tables), function(n) tibble(pair = n, n_shared = nrow(fc_tables[[n]]),
+  pct_same_direction = round(100*mean(fc_tables[[n]]$concordance != "opposite direction"), 1),
+  spearman_rho = if(nrow(fc_tables[[n]]) >= 3) round(cor(fc_tables[[n]]$fc_here, fc_tables[[n]]$fc_ext, method = "spearman"), 2) else NA_real_)))
+```
+
+```{r save,echo=FALSE}
+saveRDS(list(expr_raw = expr_raw, expr_norm = expr_norm, expr_sample = expr_sample,
+             meta = meta, meta_runs = meta_runs, annotation = annotation,
+             prepared = prepared, DE_results = DE_results,
+             covariate_summary = covariate_summary,
+             long_meta = long_meta, long_mat = long_mat, DE_long = DE_long,
+             delta = delta, delta_meta = delta_meta, DE_delta = DE_delta,
+             proteins_of_interest = poi, clinical_associations = lapply(clin_assoc, `[[`, "table"),
+             site_of_onset = site_assoc, DE_sex = DE_sex, batch_check = batch_check,
+             cohort_comparison = res_gene),
+        "results/proteomics_serum_analysis.rds")
+```
+
+## SessionInfo
+
+```{r}
+sessionInfo()
+```
